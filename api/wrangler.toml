@@ -1,0 +1,16 @@
+# Cloudflare Pages + D1 — postos-uberlandia-anp
+# Este diretório (api/) é a raiz do projeto Pages: as Functions ficam em
+# functions/api/*. O app (slice do frontend) é publicado como output do Pages;
+# ajuste pages_build_output_dir para a pasta de build do app ao integrar.
+name = "postos-uberlandia-anp"
+compatibility_date = "2025-01-01"
+# pages_build_output_dir = "../app/dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "postos-uberlandia-anp"
+# Preencher com o database_id retornado por:
+#   wrangler d1 create postos-uberlandia-anp
+database_id = "ca78616c-0486-41b4-ad36-6a15f9691ecb"
+
+# Secret (NÃO colocar aqui): wrangler pages secret put IMPORT_TOKEN
