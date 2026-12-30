@@ -20,16 +20,18 @@ coletados no Levantamento de Preços de Combustíveis (LPC).
 ## Stack
 
 - **App:** Flutter (Android/APK e Web do mesmo código), `flutter_map`;
-- **Backend:** serviço próprio (API + banco SQLite), mantido em
-  repositório privado — o código do backend não faz parte deste
-  repositório público. O app consome a API em tempo de execução e tem
-  cache offline + seed embutido como fallback.
+- **API:** Cloudflare Workers — `https://postoanp.thermotime.workers.dev`
+  (`GET /api/postos`, `GET /api/postos/:cnpj`, `GET /api/medias`,
+  `POST /api/import` protegido por token);
+- **Banco:** Cloudflare D1 (SQLite), carga idempotente por UPSERT,
+  histórico nunca apagado por ausência em importação.
 
 ## Estrutura
 
 | Pasta | Conteúdo |
 |---|---|
 | `app/` | App Flutter (telas, estado, filtros, testes) |
+| `api/` | Cloudflare Pages Functions/Worker, `schema.sql`, `seed.sql` |
 | `tools/` | Extração do HTML original, geração de seed, importação incremental |
 
 ## Como rodar

@@ -6,6 +6,3 @@ key.properties
 local.properties
 .env
 .wrangler/
-
-# Backend privado (fora do repo publico)
-api/
