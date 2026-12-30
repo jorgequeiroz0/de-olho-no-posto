@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
+import '../logic/clustering.dart';
+import '../logic/geo.dart';
+import '../logic/search.dart';
 import '../models/posto.dart';
 import '../state/app_state.dart';
 import '../widgets/detail_card.dart';
@@ -27,15 +31,83 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   late final AnimationController _pulse;
   String _camada = 'Claro'; // acompanha o tema claro padrão
   LatLng? _eu;
+  LatLng _centroInicial = _centro;
+  double _zoom = 12;
+  BBox? _bounds;
+  bool _mapPronto = false, _bootConcluido = false;
+  Timer? _debounce;
   AppState get s => widget.state;
 
   @override void initState() {
     super.initState();
     _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))
       ..repeat(reverse: true);
-    s.carregar();
+    _boot();
   }
-  @override void dispose() { _pulse.dispose(); _busca.dispose(); super.dispose(); }
+  @override void dispose() {
+    _debounce?.cancel();
+    _pulse.dispose(); _busca.dispose(); super.dispose();
+  }
+
+  // Abre na localização do usuário SE a permissão já estiver concedida
+  // (sem pedir na abertura); senão, Uberlândia. A primeira carga é só o
+  // bbox visível — nunca o estado inteiro.
+  Future<void> _boot() async {
+    var alvo = _centro;
+    try {
+      final perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.always ||
+          perm == LocationPermission.whileInUse) {
+        final pos = await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+                timeLimit: Duration(seconds: 4)));
+        alvo = LatLng(pos.latitude, pos.longitude);
+        _eu = alvo;
+      }
+    } catch (_) {/* sem localização: Uberlândia */}
+    if (!mounted) return;
+    _bootConcluido = true;
+    setState(() => _centroInicial = alvo);
+    if (_mapPronto) {
+      _map.move(alvo, 12);
+      _agendarCarga();
+    } else {
+      // Mapa ainda não montou: bbox estimado do zoom 12; o onMapReady
+      // confirma com os limites reais (cache resolve a diferença).
+      s.garantirArea(BBox(alvo.longitude - 0.09, alvo.latitude - 0.07,
+          alvo.longitude + 0.09, alvo.latitude + 0.07));
+    }
+  }
+
+  BBox _bboxDaCamera() {
+    final b = _map.camera.visibleBounds;
+    return BBox(b.west, b.south, b.east, b.north);
+  }
+
+  // Pan/zoom: espera 400ms de quietude, atualiza zoom/bounds p/ o
+  // clustering e garante as células da área (com margem de prefetch).
+  void _agendarCarga() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted || !_mapPronto) return;
+      final bbox = _bboxDaCamera();
+      setState(() { _zoom = _map.camera.zoom; _bounds = bbox; });
+      s.garantirArea(bbox.expandir(0.1));
+    });
+  }
+
+  Future<void> _buscar() async {
+    final q = _busca.text.trim();
+    if (q.isEmpty) return;
+    final r = await s.buscarRemoto(q);
+    if (!mounted) return;
+    if (r.tipo == TipoBusca.cidade) _busca.clear();
+    if (r.temDestino) _map.move(LatLng(r.lat!, r.lon!), r.zoom ?? 12);
+    if (r.mensagem.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(r.mensagem)));
+    }
+  }
 
   Future<void> _localizar() async {
     var perm = await Geolocator.checkPermission();
@@ -54,20 +126,12 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   @override Widget build(BuildContext context) {
     return ListenableBuilder(listenable: s, builder: (context, _) {
-      final cs = Theme.of(context).colorScheme;
-      if (s.loadState == LoadState.loading) {
-        return const Scaffold(body: Center(child: CircularProgressIndicator()));
-      }
-      if (s.loadState == LoadState.error) {
-        return Scaffold(body: SafeArea(child: Center(child: Column(
-          mainAxisSize: MainAxisSize.min, children: [
-            Text('Erro ao carregar dados', style: TextStyle(color: cs.onSurface)),
-            Text(s.erro ?? '', style: TextStyle(color: cs.onSurfaceVariant)),
-            const SizedBox(height: 12),
-            FilledButton(onPressed: s.carregar, child: const Text('Tentar de novo')),
-          ]))));
-      }
       final vis = s.visiveis;
+      // Marcadores só da área visível (+ margem), agrupados por zoom.
+      final area = _bounds?.expandir(0.25);
+      final noMapa = area == null ? vis : vis.where((p) =>
+          p.temCoords && area.contem(p.lat!, p.lon!)).toList();
+      final clusters = clusterPostos(noMapa, _zoom);
       final size = MediaQuery.sizeOf(context);
       final desktop = size.width >= 900;
       final safeTop = MediaQuery.paddingOf(context).top;
@@ -76,13 +140,20 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       return Scaffold(
         body: Stack(children: [
           FlutterMap(mapController: _map,
-            options: MapOptions(initialCenter: _centro, initialZoom: 12,
-              onTap: (_, __) => s.selecionar(null)),
+            options: MapOptions(initialCenter: _centroInicial, initialZoom: 12,
+              onTap: (_, __) => s.selecionar(null),
+              onMapReady: () {
+                _mapPronto = true;
+                _bounds = _bboxDaCamera();
+                if (_bootConcluido) _agendarCarga();
+              },
+              onPositionChanged: (_, __) => _agendarCarga()),
             children: [
               TileLayer(urlTemplate: _camadas[_camada],
                 userAgentPackageName: 'br.postos.uberlandia_anp'),
               MarkerLayer(markers: [
-                for (final p in vis.where((p) => p.temCoords)) _marker(p, vis),
+                for (final c in clusters)
+                  c.isSingle ? _marker(c.unico, vis) : _clusterMarker(c),
                 if (_eu != null) Marker(point: _eu!, width: 22, height: 22,
                   child: const Icon(Icons.my_location, color: Colors.blue)),
               ]),
@@ -98,7 +169,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
           // Controles laterais: somem com o card de detalhe aberto,
           // para nunca sobrepor o card nem o botão de fechar.
           if (!detalheAberto)
-            Positioned(right: 12, top: safeTop + (desktop ? 16 : 196),
+            Positioned(right: 12, top: safeTop + (desktop ? 16 : 222),
               child: _controles()),
           // Card de detalhe por cima de tudo, com altura limitada,
           // fechar no X e arrastando para baixo.
@@ -159,7 +230,9 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       'Cadastro e fiscalização: ANP, cruzamento por CNPJ das planilhas semanais de 2026. '
       'Preços: Levantamento de Preços da ANP (amostra, data de coleta no card) e Baratão. '
       'Auto de infração e interdição são medidas em processo administrativo, com direito a defesa — não são condenação definitiva. '
-      'Posto sem fiscalização não é posto aprovado. Origem atual dos dados: ${s.origem}.'),
+      'Posto sem fiscalização não é posto aprovado. Cobertura: Minas Gerais e Caldas Novas/GO, '
+      'carregada por área conforme o mapa (cache offline de 48h por região). '
+      'Origem atual dos dados: ${s.origem}.'),
     actions: [TextButton(onPressed: () => Navigator.pop(context),
       child: const Text('Fechar'))]));
 
@@ -269,6 +342,45 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         ])));
   }
 
+  Marker _clusterMarker(PostoCluster c) {
+    final cs = Theme.of(context).colorScheme;
+    final d = c.count >= 100 ? 52.0 : (c.count >= 10 ? 46.0 : 40.0);
+    return Marker(point: LatLng(c.lat, c.lon), width: d, height: d,
+      child: GestureDetector(
+        onTap: () => _map.move(LatLng(c.lat, c.lon),
+            (_map.camera.zoom + 2).clamp(3, 17).toDouble()),
+        child: Container(
+          decoration: BoxDecoration(shape: BoxShape.circle,
+            color: cs.primary.withValues(alpha: .88),
+            border: Border.all(color: Colors.white, width: 2),
+            boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
+          alignment: Alignment.center,
+          child: Text('${c.count}', style: TextStyle(
+            color: cs.onPrimary, fontWeight: FontWeight.w800,
+            fontSize: c.count >= 100 ? 13 : 14)))));
+  }
+
+  // Nota de escopo: filtros/lista/médias valem p/ o já carregado na área.
+  Widget _notaEscopo(List<Posto> vis) {
+    final cs = Theme.of(context).colorScheme;
+    final cidade = s.cidadeAtual;
+    final texto = s.precisaAproximar
+        ? 'Aproxime o mapa para carregar os postos desta área'
+        : '${vis.length} de ${s.todos.length} postos carregados na área'
+            '${cidade != null ? ' · $cidade' : ''}'
+            '${s.origem.isNotEmpty ? ' · dados: ${s.origem}' : ''}';
+    return Padding(padding: const EdgeInsets.only(top: 2),
+      child: Row(children: [
+        if (s.carregandoArea || s.buscando) ...[
+          const SizedBox(width: 12, height: 12,
+            child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 6),
+        ],
+        Expanded(child: Text(texto, style: TextStyle(
+          color: cs.onSurfaceVariant, fontSize: 11.5))),
+      ]));
+  }
+
   Widget _topo(List<Posto> vis) {
     final cs = Theme.of(context).colorScheme;
     return Glass(padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
@@ -278,10 +390,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             Expanded(child: Text('De Olho no Posto',
               style: TextStyle(color: cs.onSurface,
                 fontWeight: FontWeight.w800, fontSize: 16))),
-            Text('${vis.length}/${s.todos.length}',
-              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12,
-                fontWeight: FontWeight.w600)),
           ]),
+          _notaEscopo(vis),
           _buscaField(), _chipsMedias(),
         ]));
   }
@@ -290,11 +400,11 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final cs = Theme.of(context).colorScheme;
     return Glass(padding: const EdgeInsets.all(14),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('De Olho no Posto — Uberlândia · Fiscalização & Preços ANP 2026',
+        Text('De Olho no Posto — ${s.cidadeAtual ?? 'MG + Caldas Novas/GO'}'
+            ' · Fiscalização & Preços ANP 2026',
           style: TextStyle(color: cs.onSurface,
             fontWeight: FontWeight.w800, fontSize: 18)),
-        Text('${vis.length} de ${s.todos.length} postos · dados: ${s.origem}',
-          style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+        _notaEscopo(vis),
         _buscaField(), _chipsMedias(),
         const Divider(),
         Expanded(child: _lista(vis)),
@@ -304,9 +414,15 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   Widget _buscaField() => Padding(
     padding: const EdgeInsets.symmetric(vertical: 8),
     child: TextField(controller: _busca,
+      textInputAction: TextInputAction.search,
+      onSubmitted: (_) => _buscar(),
       decoration: InputDecoration(
-        hintText: 'Buscar nome, bairro, bandeira, CNPJ…',
+        hintText: 'Posto, bairro ou cidade (ex.: Caldas Novas)…',
         prefixIcon: const Icon(Icons.search),
+        suffixIcon: IconButton(
+          tooltip: 'Buscar na API (cidade ou posto)',
+          icon: const Icon(Icons.travel_explore),
+          onPressed: _buscar),
         filled: true,
         fillColor: Theme.of(context).colorScheme.surfaceContainerHighest
             .withValues(alpha: .55),
@@ -362,7 +478,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         leading: CircleAvatar(radius: 8, backgroundColor: statusColors[p.status]),
         title: Text(p.nome, style: TextStyle(color: cs.onSurface, fontSize: 13),
           maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text('${p.bandeira} · ${p.bairro}',
+        subtitle: Text('${p.bandeira} · ${p.bairro}'
+            '${p.cidadeUf != null ? ' · ${p.cidadeUf}' : ''}',
           style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
         trailing: comb != null && p.precos[comb] != null
           ? Text(brl(p.precos[comb]!), style: TextStyle(

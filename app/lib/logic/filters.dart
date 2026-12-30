@@ -27,7 +27,7 @@ List<Posto> aplicarFiltros(List<Posto> postos, Filtros f) {
     if (f.apps.isNotEmpty && !f.apps.every(p.apps.contains)) return false;
     if (f.bandeira != null && p.bandeira != f.bandeira) return false;
     if (q.isNotEmpty) {
-      final hay = semAcento('${p.nome} ${p.bairro} ${p.endereco} ${p.bandeira} ${p.cnpj}');
+      final hay = semAcento('${p.nome} ${p.bairro} ${p.endereco} ${p.bandeira} ${p.cnpj} ${p.municipio ?? ''} ${p.uf ?? ''}');
       if (!hay.contains(q)) return false;
     }
     return true;

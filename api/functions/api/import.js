@@ -36,12 +36,15 @@ function brDateToIso(value) {
 }
 
 const POSTO_SQL = `
-  INSERT INTO postos (cnpj, nome, bandeira, endereco, bairro, lat, lon,
-                      anp_aut, bandeira_vinc, apps_json, status, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO postos (cnpj, nome, bandeira, endereco, bairro, municipio, uf,
+                      lat, lon, anp_aut, bandeira_vinc, apps_json, status,
+                      updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(cnpj) DO UPDATE SET
     nome=excluded.nome, bandeira=excluded.bandeira,
     endereco=excluded.endereco, bairro=excluded.bairro,
+    municipio=COALESCE(excluded.municipio, postos.municipio),
+    uf=COALESCE(excluded.uf, postos.uf),
     lat=COALESCE(excluded.lat, postos.lat),
     lon=COALESCE(excluded.lon, postos.lon),
     anp_aut=COALESCE(excluded.anp_aut, postos.anp_aut),
@@ -83,7 +86,8 @@ export async function onRequestPost({ request, env }) {
       const apps = (p.apps ?? []).filter((a) => APPS.includes(a));
       statements.push(env.DB.prepare(POSTO_SQL).bind(
         cnpj, p.nome ?? null, p.bandeira ?? null, p.endereco ?? null,
-        p.bairro ?? null, p.lat ?? null, p.lon ?? null,
+        p.bairro ?? null, p.municipio ?? null, p.uf ?? null,
+        p.lat ?? null, p.lon ?? null,
         p.anp_aut ?? null, p.bandeira_vinc ?? null,
         JSON.stringify(apps), status, stamp));
       chaves.postos.add(cnpj);

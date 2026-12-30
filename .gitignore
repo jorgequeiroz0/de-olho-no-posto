@@ -6,3 +6,5 @@ key.properties
 local.properties
 .env
 .wrangler/
+data-raw/
+__pycache__/

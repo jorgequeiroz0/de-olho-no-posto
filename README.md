@@ -1,21 +1,33 @@
 # De Olho no Posto
 
-App para consultar os **152 postos de combustível de Uberlândia/MG** com os dados
-públicos da **ANP (Agência Nacional do Petróleo, Gás Natural e Biocombustíveis)**:
-fiscalização de 2026 (autos de infração, interdições cautelares) e preços
-coletados no Levantamento de Preços de Combustíveis (LPC).
+App para consultar os postos de combustível de **Minas Gerais e de
+Caldas Novas/GO** com os dados públicos da **ANP (Agência Nacional do
+Petróleo, Gás Natural e Biocombustíveis)**: fiscalização de 2026 (autos de
+infração, interdições cautelares) e preços coletados no Levantamento de
+Preços de Combustíveis (LPC). Nasceu em Uberlândia (152 postos) e expandiu
+na v1.1.0 com carga por área: o app baixa só os postos da região visível
+do mapa, nunca o estado inteiro.
 
 ## O que o app faz
 
 - Mapa com os postos, marcadores por status de fiscalização
-  (grave, formal, limpo, não fiscalizado) e selo de preço ANP;
-- Busca sem acento, filtros combináveis (status, só com preço ANP, KMV,
-  Baratão, Shell Box, bandeira) em painel lateral;
-- Chips de preço médio com ranking dos postos;
+  (grave, formal, limpo, não fiscalizado), selo de preço ANP e
+  agrupamento (clusters com contagem) em zoom aberto;
+- Abre na sua localização (se a permissão já estiver concedida) ou em
+  Uberlândia; pan/zoom carrega as células de 0,25° que faltam, com
+  cache offline por área (TTL de 48h) — zoom aberto demais pede para
+  aproximar em vez de baixar o estado;
+- Busca unificada sem acento: digitar filtra o já carregado; enviar
+  busca cidade na API (`Caldas Novas`, `Belo Horizonte/MG`, `caldas`)
+  e move o mapa, ou posto por nome/endereço/CNPJ;
+- Filtros combináveis (status, só com preço ANP, KMV, Baratão,
+  Shell Box, bandeira) em painel lateral, valendo para os postos
+  carregados na área (a nota de escopo no topo diz quantos são);
+- Chips de preço médio da cidade/área atual com ranking dos postos;
 - Card de detalhe com histórico de fiscalização, preços, regra dos 70%
   (etanol × gasolina), copiar CNPJ e abrir no Google Maps/Waze;
-- Tema claro como padrão (escuro opcional), geolocalização, cache offline
-  em JSON e seed embutido como fallback.
+- Tema claro como padrão (escuro opcional), geolocalização, cache
+  offline por área e seed embutido de Uberlândia como fallback.
 
 ## Stack
 
@@ -47,7 +59,8 @@ flutter build apk --release
 flutter build web --release
 ```
 
-A API publicada já vem configurada como base padrão do app; o seed embutido
+A API publicada já vem configurada como base padrão do app
+(`?bbox=`/`?municipio=&uf=` — ver `api/README.md`); o seed embutido
 (`app/assets/data/postos_uberlandia_anp_2026.json`) permite abrir o app
 mesmo sem rede.
 
@@ -55,6 +68,9 @@ mesmo sem rede.
 
 - Cadastro de revendedores, fiscalização semanal e preços (LPC): **ANP** —
   dados públicos, com atribuição à agência como fonte.
+- Coordenadas de postos sem lat/lon no cadastro ANP: geocodificação via
+  Nominatim, dados © OpenStreetMap contributors (ODbL), marcadas com
+  `coord_fonte='nominatim'` (as da ANP têm `coord_fonte='anp'`).
 - Preços do app Baratão: coleta própria, identificados separadamente dos
   preços ANP.
 - Tiles do mapa: Esri (escuro/satélite), OpenStreetMap.de (claro) e

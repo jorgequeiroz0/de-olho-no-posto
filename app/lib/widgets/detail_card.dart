@@ -20,7 +20,9 @@ class DetailCard extends StatelessWidget {
           Expanded(child: Text(p.nome, style: TextStyle(
             fontSize: 17, fontWeight: FontWeight.w800, color: txt))),
           IconButton(onPressed: onClose, tooltip: 'Fechar', constraints: const BoxConstraints(minWidth: 48, minHeight: 48), icon: Icon(Icons.close, color: txt2))]),
-        Text('${p.bandeira} · ${p.bairro}', style: TextStyle(color: txt2)),
+        Text('${p.bandeira} · ${p.bairro}'
+            '${p.cidadeUf != null ? ' · ${p.cidadeUf}' : ''}',
+            style: TextStyle(color: txt2)),
         Text(p.endereco, style: TextStyle(color: txt2, fontSize: 13)),
         const SizedBox(height: 6),
         Chip(label: Text(statusLabels[p.status] ?? p.status),

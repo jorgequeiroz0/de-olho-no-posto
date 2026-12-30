@@ -1,6 +1,10 @@
 -- Postos de Uberlândia / ANP 2026 — schema D1 (SQLite).
 -- Aplicar:  wrangler d1 execute postos-uberlandia-anp --remote --file=api/schema.sql
 -- Idempotente: CREATE ... IF NOT EXISTS em tudo; nenhum dado é apagado aqui.
+-- Banco antigo sem municipio/uf: ALTER TABLE postos ADD COLUMN municipio TEXT;
+-- ALTER TABLE postos ADD COLUMN uf TEXT; ALTER TABLE postos ADD COLUMN
+-- coord_fonte TEXT; (SQLite não tem ADD COLUMN IF NOT
+-- EXISTS — tools/import_mg.py confere o PRAGMA table_info antes de alterar.)
 
 CREATE TABLE IF NOT EXISTS postos (
   cnpj          TEXT PRIMARY KEY,          -- somente dígitos (14)
@@ -8,8 +12,11 @@ CREATE TABLE IF NOT EXISTS postos (
   bandeira      TEXT,
   endereco      TEXT,
   bairro        TEXT,
+  municipio     TEXT,                      -- ex.: 'Uberlândia' (NULL em bases antigas)
+  uf            TEXT,                      -- ex.: 'MG'
   lat           REAL,                      -- NULL quando a fonte não tem coordenada
   lon           REAL,                      -- NULL quando a fonte não tem coordenada
+  coord_fonte   TEXT CHECK (coord_fonte IN ('anp', 'nominatim')),
   anp_aut       TEXT,                      -- autorização ANP (ex.: PR/MG0218572)
   bandeira_vinc TEXT,                      -- data de vinculação à bandeira (DD/MM/AAAA, como na fonte)
   apps_json     TEXT NOT NULL DEFAULT '[]',-- JSON array: subconjunto de ["kmv","baratao","shellbox"]
@@ -55,6 +62,8 @@ CREATE TABLE IF NOT EXISTS import_batches (
 );
 
 CREATE INDEX IF NOT EXISTS idx_postos_bairro        ON postos (bairro);
+CREATE INDEX IF NOT EXISTS idx_postos_lat_lon       ON postos (lat, lon);
+CREATE INDEX IF NOT EXISTS idx_postos_municipio_uf  ON postos (municipio, uf);
 CREATE INDEX IF NOT EXISTS idx_fiscalizacoes_status ON fiscalizacoes (status);
 CREATE INDEX IF NOT EXISTS idx_fiscalizacoes_cnpj   ON fiscalizacoes (cnpj, id);
 CREATE INDEX IF NOT EXISTS idx_precos_data_coleta   ON precos_anp (data_coleta);

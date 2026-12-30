@@ -1,4 +1,4 @@
-# API — Postos de Uberlândia / ANP (Cloudflare Pages Functions + D1)
+# API — Postos MG + Caldas Novas/GO / ANP (Cloudflare Pages Functions + D1)
 
 Deploy atual: Worker `postoanp` em https://postoanp.thermotime.workers.dev
 (mesmos handlers via `worker-entry.js`; o Worker antigo
@@ -17,13 +17,30 @@ Lista de postos com **status corrente** (status da fiscalização mais recente;
 fallback: status agregado gravado em `postos`) e **último preço por
 combustível** (maior `data_coleta`).
 
-Filtros opcionais: `?q=` (nome/endereço/CNPJ), `?bandeira=`, `?bairro=`,
-`?status=grave|formal|limpo|nao`, `?app=kmv|baratao|shellbox`.
+Filtros opcionais (combináveis):
+
+- `?bbox=minLon,minLat,maxLon,maxLat` — só postos com lat/lon dentro da
+  caixa (`400` se inválido: formato, fora do globo ou min ≥ max);
+- `?municipio=&uf=` — cidade sem acento/caixa (`uberlandia` acha
+  Uberlândia); sem match exato, aceita substring (`caldas` acha
+  Caldas Novas). Linhas legadas com `municipio NULL` contam como
+  Uberlândia/MG até o backfill;
+- `?q=` (nome/endereço/CNPJ), `?bandeira=`, `?bairro=`,
+  `?status=grave|formal|limpo|nao`, `?app=kmv|baratao|shellbox`;
+- `?limit=N` (1..20000) — teto de resultados; resposta ganha
+  `"truncado": true` quando corta.
+
+Sem parâmetros: todos os postos (compat com clientes antigos) — o app
+novo sempre manda `bbox` ou `municipio`. Preços e fiscalizações são
+buscados com join no mesmo filtro (escopados à área/cidade, não à
+tabela inteira). GETs respondem com
+`Cache-Control: public, max-age=300, stale-while-revalidate=3600`.
 
 ```json
 { "total": 1, "postos": [{
   "cnpj": "63501651000185", "nome": "Auto Posto Baguari Ltda",
   "bandeira": "Ipiranga", "endereco": "...", "bairro": "Alto Umuarama",
+  "municipio": "Uberlândia", "uf": "MG",
   "lat": -18.8832332, "lon": -48.2504622,
   "anp_aut": "PR/MG0252157", "bandeira_vinc": "23/02/2026",
   "apps": ["kmv", "baratao"], "status": "formal",
@@ -46,6 +63,9 @@ Detalhe (CNPJ com ou sem pontuação) + histórico de fiscalizações
 Média/mínimo/máximo por combustível **e fonte**, calculados em SQL sobre a
 coleta mais recente de cada par (ANP e Baratão não são misturados: datas e
 naturezas diferentes — preço de bomba pesquisado vs. preço no app).
+Escopo opcional: `?municipio=&uf=` (mesma regra de acento/substring) e/ou
+`?bbox=`; a coleta mais recente também é calculada dentro do escopo.
+Sem parâmetros: tudo (compat).
 
 ```json
 { "medias": [{ "combustivel": "gasolina", "fonte": "anp_2026_12_15",
@@ -82,8 +102,10 @@ lat/lon nulos seguros): `tools/IMPORTACAO.md`. Alternativa offline equivalente:
 
 ## Deploy
 
-Pré-requisitos: conta Cloudflare + `wrangler` autenticado. **Nada aqui foi
-publicado ainda** — os passos abaixo são para executar quando decidir.
+O Worker `postoanp` já está publicado (ver topo). Redeploy: bundle do
+`worker-entry.js` (esbuild) e upload do script preservando os bindings
+`DB` (D1) e o secret `IMPORT_TOKEN` (`keep_bindings: ["secret_text"]`).
+Os passos abaixo são o setup original do zero (Pages/D1).
 
 ```bash
 cd postos-uberlandia-anp

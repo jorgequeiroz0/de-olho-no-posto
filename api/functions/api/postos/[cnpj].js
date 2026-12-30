@@ -35,5 +35,5 @@ export async function onRequestGet({ params, env }) {
     })),
     precos,
     precos_por_combustivel: precosPorCombustivel,
-  });
+  }, 200, { cache: true });
 }

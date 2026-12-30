@@ -1,7 +1,7 @@
 name: postos_uberlandia_anp
-description: "De Olho no Posto — fiscalização e preços ANP dos postos de Uberlândia"
+description: "De Olho no Posto — fiscalização e preços ANP dos postos de MG e Caldas Novas/GO"
 publish_to: 'none'
-version: 1.0.4+5
+version: 1.1.0+6
 environment:
   sdk: ^3.5.0
 dependencies:
