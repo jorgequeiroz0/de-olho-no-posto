@@ -30,6 +30,20 @@ void main() {
     final out = aplicarFiltros(ps, const Filtros(combustivel: 'gasolina'));
     expect(out.first.nome, 'B');
   });
+  test('motivo da fiscalização via API e via seed', () {
+    final api = Posto.fromJson({'nome':'X','cnpj':'1','bandeira':'Vibra',
+      'endereco':'','bairro':'','status':'grave',
+      'fiscalizacoes':[{'periodo':'2 a 6/2/2026','status':'grave',
+        'interdicao_cautelar':true,'motivo':'Gasolina fora de especificação'}]});
+    expect(api.motivos.single.motivo, 'Gasolina fora de especificação');
+    expect(api.motivos.single.interdicao, isTrue);
+    expect(Posto.fromJson(api.toJson()).motivos.single.periodo, '2 a 6/2/2026');
+    final seed = Posto.fromJson({'nome':'Y','cnpj':'2','bandeira':'Ale',
+      'endereco':'','bairro':'','status':'formal',
+      'detalhes':['9 a 13/3/2026: Termodensímetro EHC sem funcionamento']});
+    expect(seed.motivos.single.periodo, '9 a 13/3/2026');
+    expect(seed.motivos.single.motivo, contains('Termodensímetro'));
+  });
   test('regra dos 70%', () {
     expect(regra70(mk('A','limpo', precos: {'etanol':4.2,'gasolina':6.0})),
       closeTo(0.70, 0.001));

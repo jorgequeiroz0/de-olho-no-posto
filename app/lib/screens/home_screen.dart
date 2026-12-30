@@ -93,9 +93,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               width: 380, child: _painel(vis))
           else
             Positioned(left: 10, right: 10, top: safeTop + 8, child: _topo(vis)),
-          if (!desktop && !detalheAberto)
-            Positioned(left: 10, right: 10, bottom: safeBottom + 10, height: 168,
-              child: Glass(padding: const EdgeInsets.all(6), child: _lista(vis))),
+          // Sem lista inferior na abertura: mapa livre; detalhe só ao
+          // tocar num posto. A lista fica atrás do botão lateral.
           // Controles laterais: somem com o card de detalhe aberto,
           // para nunca sobrepor o card nem o botão de fechar.
           if (!detalheAberto)
@@ -135,6 +134,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
           ))));
     return Column(children: [
       btn(Icons.tune, _abrirFiltros, 'Filtros', badge: _filtrosAtivos),
+      btn(Icons.list, _abrirLista, 'Lista de postos'),
       btn(Icons.add, () => _map.move(_map.camera.center, _map.camera.zoom + 1), 'Aproximar'),
       btn(Icons.remove, () => _map.move(_map.camera.center, _map.camera.zoom - 1), 'Afastar'),
       btn(Icons.center_focus_strong, () => _map.move(_centro, 12), 'Centralizar em Uberlândia'),
@@ -330,7 +330,28 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       ]));
   }
 
-  Widget _lista(List<Posto> vis) {
+  void _abrirLista() {
+    showModalBottomSheet<void>(
+      context: context, isScrollControlled: true, showDragHandle: true,
+      builder: (ctx) => ListenableBuilder(listenable: s, builder: (ctx, _) {
+        final cs = Theme.of(ctx).colorScheme;
+        return SafeArea(child: SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * 0.7,
+          child: Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(child: Text('Postos (${s.visiveis.length})',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800,
+                    color: cs.onSurface))),
+                IconButton(onPressed: () => Navigator.pop(ctx),
+                  tooltip: 'Fechar', icon: const Icon(Icons.close)),
+              ]),
+              Expanded(child: _lista(s.visiveis, fecharAoTocar: true)),
+            ]))));
+      }));
+  }
+
+  Widget _lista(List<Posto> vis, {bool fecharAoTocar = false}) {
     final cs = Theme.of(context).colorScheme;
     if (vis.isEmpty) return Center(child: Text(
       'Nenhum posto com esses filtros', style: TextStyle(color: cs.onSurfaceVariant)));
@@ -348,6 +369,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               color: i == 0 ? const Color(0xFF059669) : cs.onSurface,
               fontWeight: FontWeight.w800)) : null,
         onTap: () {
+          if (fecharAoTocar) Navigator.pop(context);
           s.selecionar(p);
           if (p.temCoords) _map.move(LatLng(p.lat!, p.lon!), 15);
         });

@@ -49,17 +49,29 @@ class DetailCard extends StatelessWidget {
             '${r70 <= 0.70 ? 'etanol compensa' : 'gasolina compensa'}',
             style: TextStyle(color: Color(0xFF1FA463), fontWeight: FontWeight.w600)),
         ],
-        if (p.detalhes.isNotEmpty) ...[
+        if (p.motivos.isNotEmpty) ...[
           const SizedBox(height: 12),
-          const Text('Fiscalização ANP 2026',
-            style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
-          ...p.detalhes.map((d) {
-            final inter = d.toLowerCase().contains('interdi');
-            return Padding(padding: const EdgeInsets.only(top: 4),
-              child: Text(d, style: TextStyle(
-                color: inter ? const Color(0xFFE5483F) : txt2,
-                fontWeight: inter ? FontWeight.w800 : FontWeight.normal, fontSize: 13)));
-          }),
+          Text('Fiscalização ANP 2026 — motivo da autuação/interdição',
+            style: TextStyle(color: txt, fontWeight: FontWeight.w700)),
+          ...p.motivos.map((f) => Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text([
+                if (f.periodo != null) f.periodo!,
+                statusLabels[f.status] ?? f.status,
+                if (f.interdicao) 'INTERDIÇÃO CAUTELAR',
+              ].join(' · '), style: TextStyle(
+                color: f.interdicao ? const Color(0xFFE5483F)
+                    : (statusColors[f.status] ?? txt2),
+                fontWeight: FontWeight.w800, fontSize: 12)),
+              Text(f.motivo, style: TextStyle(color: txt2, fontSize: 13)),
+            ]))),
+          Padding(padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Auto de infração e interdição são medidas em processo '
+              'administrativo, com direito a defesa — não são condenação definitiva.',
+              style: TextStyle(color: txt2, fontSize: 11,
+                fontStyle: FontStyle.italic))),
         ],
         const SizedBox(height: 12),
         Wrap(spacing: 8, children: [
