@@ -12,7 +12,9 @@ export const CORS_HEADERS = {
 
 // Cache de leitura pública: dados mudam em importações semanais; 5 min de
 // cache + stale-while-revalidate alivia o D1 sem esconder importação nova
-// por muito tempo. Erros (4xx/5xx) nunca são cacheados.
+// por muito tempo. Erros (4xx/5xx) nunca são cacheados. A compressão
+// (gzip/zstd) é feita pela borda do Cloudflare conforme o Accept-Encoding
+// do cliente — verificada ao vivo; não comprimir à mão no Worker.
 export const CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
 
 export function json(data, status = 200, { cache = false } = {}) {
@@ -45,6 +47,58 @@ export function normalizeText(value) {
     .replace(/\s+/g, " ");
 }
 
+// Escapa curingas de LIKE p/ uso com ESCAPE '\': q="%" casa só "%" literal.
+export function escapeLike(value) {
+  return String(value ?? "").replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+// Texto normalizado gravado em postos.nome_norm (busca ?q= sem acento):
+// nome + município + bairro + endereço.
+export function nomeNormFor({ nome, municipio, bairro, endereco } = {}) {
+  return normalizeText([nome, municipio, bairro, endereco]
+    .filter((v) => v != null && String(v).trim() !== "").join(" "));
+}
+
+// Expressão SQL equivalente (aproximada) a normalizeText p/ uma coluna:
+// lower() do SQLite só cobre ASCII, então os acentos maiúsculos entram na
+// cadeia de replace também. Usada no filtro ?bairro= (comparação exata
+// sem acento/caixa).
+const ACENTOS_SQL = [
+  ["áàâãäÁÀÂÃÄ", "a"], ["éèêëÉÈÊË", "e"], ["íìîïÍÌÎÏ", "i"],
+  ["óòôõöÓÒÔÕÖ", "o"], ["úùûüÚÙÛÜ", "u"], ["çÇ", "c"], ["ñÑ", "n"],
+];
+export function sqlNormalizeExpr(coluna) {
+  let expr = `lower(trim(COALESCE(${coluna}, '')))`;
+  for (const [chars, base] of ACENTOS_SQL) {
+    for (const ch of chars) expr = `replace(${expr}, '${ch}', '${base}')`;
+  }
+  return expr;
+}
+
+// ISO YYYY-MM-DD de verdade (rejeita 2026-02-30).
+export function isValidIsoDate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? "").trim());
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+// Fim do período de fiscalização como ISO, a partir do texto da fonte.
+// Formatos presentes no banco: "14/12 a 18/12/2026", "2 a 6/2/2026",
+// "22/12/2025 a 09/01/2026", "30/3 a 2/4/2026". Também aceita data única
+// "DD/MM/AAAA" e ISO. Sem parse -> null (periodo_fim fica NULL e o status
+// corrente cai no desempate por id).
+export function parsePeriodoFim(texto) {
+  const t = String(texto ?? "").trim();
+  if (!t) return null;
+  if (isValidIsoDate(t)) return t;
+  const m = /(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/.exec(t);
+  if (!m) return null;
+  const iso = `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  return isValidIsoDate(iso) ? iso : null;
+}
+
 // bbox=minLon,minLat,maxLon,maxLat -> {minLon,minLat,maxLon,maxLat};
 // undefined se ausente, null se inválido (formato, NaN, fora do globo,
 // min >= max).
@@ -63,27 +117,6 @@ export function parseBbox(value) {
 export const STATUSES = ["grave", "formal", "limpo", "nao"];
 export const APPS = ["kmv", "baratao", "shellbox"];
 
-// As colunas municipio/uf entram por migração separada (schema.sql/import).
-// Até lá o banco só tem Uberlândia/MG: a API precisa funcionar antes e
-// depois, sem 500 por coluna inexistente. Checagem com cache curto por
-// isolate (a migração é detectada em <= 60s sem redeploy).
-let _colunasCache = { ts: 0, tem: null };
-export async function temMunicipioUf(env) {
-  const agora = Date.now();
-  if (_colunasCache.tem !== null && agora - _colunasCache.ts < 60_000) {
-    return _colunasCache.tem;
-  }
-  try {
-    const { results } = await env.DB.prepare(
-      "SELECT name FROM pragma_table_info('postos') WHERE name IN ('municipio','uf')"
-    ).all();
-    _colunasCache = { ts: agora, tem: results.length === 2 };
-  } catch {
-    _colunasCache = { ts: agora, tem: false };
-  }
-  return _colunasCache.tem;
-}
-
 // Resolve o filtro ?municipio=&uf= para os valores canônicos gravados no
 // banco, comparando sem acento/caixa em JS (o SQLite não tem unaccent e o
 // lower() dele só cobre ASCII). A lista distinta de municípios é pequena
@@ -100,15 +133,6 @@ export async function resolveMunicipio(env, municipio, uf) {
   const ufNorm = uf ? String(uf).trim().toUpperCase() : "";
   if (!mun && !ufNorm) return null;
 
-  if (!(await temMunicipioUf(env))) {
-    // Banco pré-migração: só existe Uberlândia/MG.
-    const casaUberlandia = !mun || "uberlandia".includes(mun);
-    const casaUf = !ufNorm || ufNorm === "MG";
-    return casaUberlandia && casaUf
-      ? { pares: [{ municipio: "Uberlândia", uf: "MG" }], preMigracao: true }
-      : { vazio: true };
-  }
-
   const { results } = await env.DB.prepare(
     "SELECT DISTINCT municipio, uf FROM postos WHERE municipio IS NOT NULL"
   ).all();
@@ -119,33 +143,20 @@ export async function resolveMunicipio(env, municipio, uf) {
       ? exatos
       : pares.filter((r) => normalizeText(r.municipio).includes(mun));
   }
-  // Linhas legadas (pré-migração) ficam com municipio NULL e são todas de
-  // Uberlândia/MG: entram no filtro dessa cidade até o backfill rodar.
-  const casaLegado = (!mun || "uberlandia".includes(mun)) && (!ufNorm || ufNorm === "MG");
-  if (casaLegado) {
-    const legado = await env.DB.prepare(
-      "SELECT COUNT(*) AS n FROM postos WHERE municipio IS NULL").first();
-    if (legado?.n > 0) pares = [...pares, { municipio: null, uf: null }];
-  }
   return pares.length ? { pares } : { vazio: true };
 }
 
 // Condição SQL + binds p/ um resultado de resolveMunicipio (alias p).
-// Pré-migração não há coluna p/ filtrar: tudo no banco já é Uberlândia/MG.
 export function municipioWhere(resolvido) {
-  if (!resolvido || resolvido.preMigracao) return null;
-  const conds = resolvido.pares.map((r) =>
-    r.municipio == null ? "(p.municipio IS NULL)" : "(p.municipio = ? AND p.uf = ?)");
-  const binds = resolvido.pares
-    .filter((r) => r.municipio != null)
-    .flatMap((r) => [r.municipio, r.uf]);
+  if (!resolvido) return null;
+  const conds = resolvido.pares.map(() => "(p.municipio = ? AND p.uf = ?)");
+  const binds = resolvido.pares.flatMap((r) => [r.municipio, r.uf]);
   return { sql: `(${conds.join(" OR ")})`, binds };
 }
 
 // Linha de `postos` (+ status corrente) -> objeto da API.
-// municipio/uf: undefined (coluna ainda não existe) ou null (linha legada
-// pré-migração) vira Uberlândia/MG, que é tudo o que o banco tinha antes
-// da expansão; importações novas sempre gravam municipio/uf.
+// municipio/uf NULL (importação antiga sem cidade) vira Uberlândia/MG p/
+// não quebrar cliente que espera string; importações novas gravam os dois.
 export function postoOut(row) {
   let apps = [];
   try { apps = JSON.parse(row.apps_json || "[]"); } catch { apps = []; }
@@ -167,11 +178,14 @@ export function postoOut(row) {
   };
 }
 
-// Status corrente = status da fiscalização mais recente (maior id = último
-// evento importado); fallback p/ o status agregado gravado em postos.
+// Status corrente = status da fiscalização com maior periodo_fim (data do
+// evento, não ordem de importação); id só desempata (mesmo período ou
+// periodo_fim NULL). Fallback p/ o status agregado gravado em postos.
 export const STATUS_CORRENTE_EXPR = `
   COALESCE(
     (SELECT f.status FROM fiscalizacoes f
-      WHERE f.cnpj = p.cnpj ORDER BY f.id DESC LIMIT 1),
+      WHERE f.cnpj = p.cnpj
+      ORDER BY f.periodo_fim IS NULL, f.periodo_fim DESC, f.id DESC
+      LIMIT 1),
     p.status, 'nao')`;
 export const STATUS_CORRENTE_SQL = `${STATUS_CORRENTE_EXPR} AS status_corrente`;

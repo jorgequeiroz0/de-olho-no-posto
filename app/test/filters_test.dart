@@ -5,7 +5,9 @@ Posto mk(String nome, String status, {double? lat, Map<String,double> precos = c
   List<String> apps = const [], String bandeira = 'Vibra', String bairro = 'Centro'}) =>
   Posto(nome: nome, cnpj: '12345678000199', bandeira: bandeira, endereco: 'Rua A',
     bairro: bairro, status: status, lat: lat, lon: lat == null ? null : -48.2,
-    precos: precos, apps: apps);
+    precos: precos.map((k, v) => MapEntry(
+        k, PrecoInfo(v, fonte: 'anp_2026_12_22', dataColeta: '2026-12-22'))),
+    apps: apps);
 void main() {
   test('parsing com lat/lon nulo', () {
     final p = Posto.fromJson({'nome':'X','cnpj':'1','bandeira':'Vibra','endereco':'',

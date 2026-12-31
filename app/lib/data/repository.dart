@@ -20,30 +20,39 @@ class PostosRepository {
       : _client = client ?? http.Client(),
         cache = cache ?? AreaCache();
 
-  Future<List<Posto>> _getPostos(Map<String, String> params) async {
+  Future<({List<Posto> postos, bool truncado})> _getPostos(
+      Map<String, String> params) async {
     final uri = Uri.parse('$apiBase/api/postos')
         .replace(queryParameters: params);
     final r = await _client.get(uri).timeout(const Duration(seconds: 15));
     if (r.statusCode != 200) {
       throw StateError('API ${r.statusCode} em /api/postos?$params');
     }
-    final list = (jsonDecode(r.body)['postos'] as List?) ?? [];
-    return list
-        .whereType<Map>()
-        .map((e) => Posto.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
-        .toList();
+    final body = jsonDecode(r.body) as Map<String, dynamic>;
+    final list = (body['postos'] as List?) ?? [];
+    return (
+      postos: list
+          .whereType<Map>()
+          .map((e) =>
+              Posto.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+          .toList(),
+      truncado: body['truncado'] == true,
+    );
   }
 
   /// Postos dentro da caixa visível (carga inicial e pan/zoom).
-  Future<List<Posto>> fetchBBox(BBox bbox) =>
-      _getPostos({'bbox': bbox.toApiParam()});
+  Future<List<Posto>> fetchBBox(BBox bbox) async =>
+      (await _getPostos({'bbox': bbox.toApiParam()})).postos;
 
   /// Postos de um município (busca por cidade; nome sem acento ok).
-  Future<List<Posto>> fetchMunicipio(String cidade, {String? uf}) =>
-      _getPostos({'municipio': cidade, if (uf != null) 'uf': uf});
+  Future<List<Posto>> fetchMunicipio(String cidade, {String? uf}) async =>
+      (await _getPostos(
+              {'municipio': cidade, if (uf != null) 'uf': uf}))
+          .postos;
 
-  /// Busca textual na API (nome/endereço/CNPJ), teto de 200.
-  Future<List<Posto>> fetchBusca(String q) =>
+  /// Busca textual na API (nome/endereço/CNPJ), teto de 200. O flag
+  /// `truncado` da API sobe p/ a UI avisar p/ refinar a busca.
+  Future<({List<Posto> postos, bool truncado})> fetchBusca(String q) =>
       _getPostos({'q': q, 'limit': '200'});
 
   /// Médias escopadas à cidade atual (ou à caixa, se a cidade é

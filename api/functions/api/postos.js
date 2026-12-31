@@ -4,16 +4,22 @@
 //   ?bbox=minLon,minLat,maxLon,maxLat  só postos com lat/lon dentro da caixa
 //   ?municipio=&uf=                    cidade (sem acento/caixa; substring
 //                                      se não houver match exato)
-//   ?q=&bandeira=&bairro=&status=&app= filtros originais
+//   ?q=&bandeira=&bairro=&status=&app= filtros originais (?q= e ?bairro=
+//                                      sem acento/caixa; curingas de LIKE
+//                                      no ?q= são literais)
 //   ?limit=N                           teto de resultados (1..20000)
-// Sem parâmetros: comportamento original (todos os postos) p/ compat —
-// o app novo sempre manda bbox ou municipio.
+// Sem bbox nem municipio o limite padrão é 2000 (resposta ganha
+// "truncado": true quando corta) — não devolver o estado inteiro numa
+// chamada pública. Com bbox/municipio e sem limit, vem tudo do escopo.
 import {
   json, options, postoOut, parseBbox, resolveMunicipio, municipioWhere,
+  normalizeText, escapeLike, sqlNormalizeExpr,
   STATUS_CORRENTE_SQL, STATUS_CORRENTE_EXPR, STATUSES, APPS,
 } from "./_utils.js";
 
 export const onRequestOptions = options;
+
+export const LIMITE_PADRAO_SEM_ESCOPO = 2000;
 
 export async function onRequestGet({ request, env }) {
   const url = new URL(request.url);
@@ -37,6 +43,8 @@ export async function onRequestGet({ request, env }) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 20000) {
       return json({ erro: "limit inválido (1..20000)" }, 400);
     }
+  } else if (!bbox && !municipio) {
+    limit = LIMITE_PADRAO_SEM_ESCOPO;
   }
   if (uf && !/^[A-Za-z]{2}$/.test(uf.trim())) return json({ erro: "uf inválida" }, 400);
 
@@ -52,15 +60,30 @@ export async function onRequestGet({ request, env }) {
   const munWhere = municipioWhere(resolvido);
   if (munWhere) { where.push(munWhere.sql); binds.push(...munWhere.binds); }
   if (q) {
-    // CNPJ só entra se a busca tem dígitos: LIKE '%%' casaria tudo.
+    // Busca sem acento em nome_norm (nome+município+bairro+endereço);
+    // nome/endereço crus como fallback p/ linha sem nome_norm (importação
+    // antiga). Curingas escapados: q="%" não casa tudo. CNPJ só entra se
+    // a busca tem dígitos.
+    const termoNorm = `%${escapeLike(normalizeText(q))}%`;
+    const termoCru = `%${escapeLike(q)}%`;
     const digitos = q.replace(/\D/g, "");
-    where.push(digitos
-      ? "(p.nome LIKE ? OR p.endereco LIKE ? OR p.cnpj LIKE ?)"
-      : "(p.nome LIKE ? OR p.endereco LIKE ?)");
-    binds.push(`%${q}%`, `%${q}%`, ...(digitos ? [`%${digitos}%`] : []));
+    const conds = [
+      "p.nome_norm LIKE ? ESCAPE '\\'",
+      "p.nome LIKE ? ESCAPE '\\'",
+      "p.endereco LIKE ? ESCAPE '\\'",
+    ];
+    binds.push(termoNorm, termoCru, termoCru);
+    if (digitos) {
+      conds.push("p.cnpj LIKE ? ESCAPE '\\'");
+      binds.push(`%${escapeLike(digitos)}%`);
+    }
+    where.push(`(${conds.join(" OR ")})`);
   }
   if (bandeira) { where.push("p.bandeira = ?"); binds.push(bandeira); }
-  if (bairro) { where.push("p.bairro = ?"); binds.push(bairro); }
+  if (bairro) {
+    where.push(`${sqlNormalizeExpr("p.bairro")} = ?`);
+    binds.push(normalizeText(bairro));
+  }
   if (app) { where.push("p.apps_json LIKE ?"); binds.push(`%"${app}"%`); }
   // Status corrente no WHERE (antes era filtro em JS depois de carregar
   // preços/fiscalizações de todo mundo).
@@ -81,11 +104,10 @@ export async function onRequestGet({ request, env }) {
   const truncado = limit != null && rowsAll.length > limit;
   const rows = truncado ? rowsAll.slice(0, limit) : rowsAll;
 
-  // Preços e fiscalizações ESCOPADOS aos postos retornados: join com o
-  // mesmo filtro (alias p), em vez de varrer as tabelas inteiras. Com
-  // limit, o escopo é o conjunto filtrado (superset dos retornados) —
-  // ainda proporcional à área/cidade, nunca ao estado inteiro quando há
-  // bbox/municipio. Sem filtro nenhum (compat) é tudo, como antes.
+  // Preços e fiscalizações ESCOPADOS ao filtro (join com o mesmo WHERE,
+  // alias p), em vez de varrer as tabelas inteiras. Com limit, o escopo
+  // é o conjunto filtrado (superset dos retornados) — ainda proporcional
+  // à área/cidade, nunca ao estado inteiro quando há bbox/municipio.
   const precosPorPosto = new Map();
   const fiscPorPosto = new Map();
   if (rows.length) {
@@ -107,17 +129,19 @@ export async function onRequestGet({ request, env }) {
       };
     }
 
-    // Fiscalizações com motivo (descricao) para o card de detalhe.
+    // Fiscalizações com motivo (descricao) para o card de detalhe, em
+    // ordem cronológica do período (id desempata).
     const { results: fiscs } = await env.DB.prepare(`
-      SELECT f.cnpj, f.periodo, f.status, f.interdicao_cautelar, f.descricao
+      SELECT f.cnpj, f.periodo, f.periodo_fim, f.status,
+             f.interdicao_cautelar, f.descricao
       FROM fiscalizacoes f
       JOIN postos p ON p.cnpj = f.cnpj
       ${whereSql}
-      ORDER BY f.id`).bind(...binds).all();
+      ORDER BY f.periodo_fim IS NULL, f.periodo_fim, f.id`).bind(...binds).all();
     for (const f of fiscs) {
       if (!fiscPorPosto.has(f.cnpj)) fiscPorPosto.set(f.cnpj, []);
       fiscPorPosto.get(f.cnpj).push({
-        periodo: f.periodo, status: f.status,
+        periodo: f.periodo, periodo_fim: f.periodo_fim, status: f.status,
         interdicao_cautelar: !!f.interdicao_cautelar, motivo: f.descricao,
       });
     }

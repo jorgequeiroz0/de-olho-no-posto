@@ -11,7 +11,11 @@ export default {
     const ctx = { request, env, params: {} };
     if (url.pathname === "/api/postos" && request.method === "GET") return postosGet(ctx);
     const m = url.pathname.match(/^\/api\/postos\/([^/]+)$/);
-    if (m && request.method === "GET") { ctx.params.cnpj = decodeURIComponent(m[1]); return postoGet(ctx); }
+    if (m && request.method === "GET") {
+      try { ctx.params.cnpj = decodeURIComponent(m[1]); }
+      catch { return json({ erro: "CNPJ inválido" }, 400); }
+      return postoGet(ctx);
+    }
     if (url.pathname === "/api/medias" && request.method === "GET") return mediasGet(ctx);
     if (url.pathname === "/api/import" && request.method === "POST") return importPost(ctx);
     if (url.pathname === "/") return json({ servico: "postos-uberlandia-anp", rotas: ["/api/postos", "/api/postos/:cnpj", "/api/medias", "/api/import"] });

@@ -42,6 +42,21 @@ android {
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
                 keyPassword = props.getProperty("keyPassword")
+            } else {
+                // Sem key.properties o release sai assinado com a chave
+                // de DEBUG (ver buildTypes): não serve p/ distribuir e
+                // não atualiza instalação assinada com a chave real.
+                // Aviso alto, sem quebrar build debug.
+                println("""
+                    |
+                    |================================================================
+                    |  AVISO: android/key.properties NAO encontrado!
+                    |  O build RELEASE sera assinado com a chave de DEBUG.
+                    |  NAO distribua esse APK/AAB como release.
+                    |  Crie android/key.properties (storeFile, storePassword,
+                    |  keyAlias, keyPassword) p/ assinar com a chave real.
+                    |================================================================
+                    |""".trimMargin())
             }
         }
     }

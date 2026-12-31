@@ -9,7 +9,7 @@ Regras:
     (a fonte não classifica cada evento isoladamente). interdicao_cautelar=1
     quando a descrição indica interdição cautelar — com guarda de negação:
     "fiscalizado, sem auto/interdição/apreensão" NÃO é interdição.
-    hash_evento = sha256("cnpj|periodo|descricao").
+    hash_evento = sha256("cnpj|periodo|status") (descricao corrigida atualiza via upsert; status no hash preserva eventos distintos na mesma semana).
   - precos_anp (ANP): postos[].precos, exceto o campo `coleta`
     (DD/MM/AAAA -> data_coleta ISO; fonte = anp_AAAA_MM_DD).
   - precos_anp (Baratão): strings de baratao_info[].precos
@@ -89,8 +89,35 @@ def has_interdicao(descricao: str) -> bool:
     return True
 
 
-def hash_evento(cnpj: str, periodo: str, descricao: str) -> str:
-    return hashlib.sha256(f"{cnpj}|{periodo}|{descricao}".encode("utf-8")).hexdigest()
+def hash_evento(cnpj: str, periodo: str, status: str) -> str:
+    return hashlib.sha256(f"{cnpj}|{periodo}|{status}".encode("utf-8")).hexdigest()
+
+
+def periodo_fim_iso(periodo: str) -> str | None:
+    """'14/12 a 18/12/2026' -> '2026-12-18'; None se não parsear."""
+    m = re.search(r"a\s+(\d{1,2}/\d{1,2}/\d{4})", periodo or "")
+    if not m:
+        m = re.search(r"(\d{1,2}/\d{1,2}/\d{4})\s*$", periodo or "")
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%d/%m/%Y").date().isoformat()
+    except ValueError:
+        return None
+
+
+def nome_norm(*parts) -> str:
+    text = " ".join(str(x) for x in parts if x)
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", text.lower()).strip()
+
+
+def preco_float(value) -> float | None:
+    try:
+        v = float(str(value).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
 
 
 BARATAO_ITEM = re.compile(r"^(.+?)\s+R\$\s*([\d.]+,\d{2})$")
@@ -120,10 +147,11 @@ def posto_upsert(p: dict, updated_at: str) -> str:
         cnpj, p.get("nome"), p.get("bandeira"), p.get("endereco"), p.get("bairro"),
         p.get("lat"), p.get("lon"), p.get("anp_aut"), p.get("bandeira_vinc"),
         json.dumps(p.get("apps") or [], ensure_ascii=False), status, updated_at,
+        nome_norm(p.get("nome"), p.get("municipio"), p.get("bairro"), p.get("endereco")),
     ]
     return (
         "INSERT INTO postos (cnpj, nome, bandeira, endereco, bairro, lat, lon,"
-        " anp_aut, bandeira_vinc, apps_json, status, updated_at) VALUES ("
+        " anp_aut, bandeira_vinc, apps_json, status, updated_at, nome_norm) VALUES ("
         + ", ".join(sql_literal(v) for v in values)
         + ") ON CONFLICT(cnpj) DO UPDATE SET"
           " nome=excluded.nome, bandeira=excluded.bandeira,"
@@ -133,20 +161,22 @@ def posto_upsert(p: dict, updated_at: str) -> str:
           " anp_aut=COALESCE(excluded.anp_aut, postos.anp_aut),"
           " bandeira_vinc=COALESCE(excluded.bandeira_vinc, postos.bandeira_vinc),"
           " apps_json=excluded.apps_json, status=excluded.status,"
-          " updated_at=excluded.updated_at;"
+          " nome_norm=excluded.nome_norm, updated_at=excluded.updated_at;"
     )
 
 
 def fiscalizacao_upsert(cnpj: str, periodo: str, descricao: str, status: str,
                         created_at: str) -> str:
-    values = [cnpj, periodo, status, 1 if has_interdicao(descricao) else 0,
-              descricao, hash_evento(cnpj, periodo, descricao), created_at]
+    values = [cnpj, periodo, periodo_fim_iso(periodo), status,
+              1 if has_interdicao(descricao) else 0,
+              descricao, hash_evento(cnpj, periodo, status), created_at]
     return (
-        "INSERT INTO fiscalizacoes (cnpj, periodo, status, interdicao_cautelar,"
-        " descricao, hash_evento, created_at) VALUES ("
+        "INSERT INTO fiscalizacoes (cnpj, periodo, periodo_fim, status,"
+        " interdicao_cautelar, descricao, hash_evento, created_at) VALUES ("
         + ", ".join(sql_literal(v) for v in values)
         + ") ON CONFLICT(hash_evento) DO UPDATE SET"
-          " status=excluded.status,"
+          " status=excluded.status, descricao=excluded.descricao,"
+          " periodo_fim=COALESCE(excluded.periodo_fim, fiscalizacoes.periodo_fim),"
           " interdicao_cautelar=excluded.interdicao_cautelar;"
     )
 
@@ -200,8 +230,12 @@ def build_seed(data: dict) -> tuple[list[str], collections.Counter]:
         for combustivel, preco in precos.items():
             if combustivel == "coleta":
                 continue
+            valor = preco_float(preco)
+            if valor is None:
+                counts["precos_invalidos_ignorados"] += 1
+                continue
             lines.append(preco_upsert(normalize_cnpj(p["cnpj"]), data_coleta,
-                                      combustivel, float(preco), fonte))
+                                      combustivel, valor, fonte))
             counts["precos_anp"] += 1
             counts[f"precos:{fonte}:{combustivel}"] += 1
 

@@ -65,9 +65,11 @@ class ResultadoBusca {
   final double? lat, lon, zoom;
   final String? municipio, uf;
   final int total;
+  final bool truncado; // API cortou no teto: refinar a busca
   final String mensagem;
   const ResultadoBusca(this.tipo, {this.lat, this.lon, this.zoom,
-    this.municipio, this.uf, this.total = 0, required this.mensagem});
+    this.municipio, this.uf, this.total = 0, this.truncado = false,
+    required this.mensagem});
   bool get temDestino => lat != null && lon != null;
 }
 

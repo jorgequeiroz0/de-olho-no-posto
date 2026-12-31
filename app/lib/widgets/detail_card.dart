@@ -8,7 +8,7 @@ class DetailCard extends StatelessWidget {
   final Posto posto; final Map<String, double> medias; final VoidCallback onClose;
   const DetailCard({super.key, required this.posto, required this.medias, required this.onClose});
   @override Widget build(BuildContext context) {
-    final p = posto; final r70 = regra70(p);
+    final p = posto; final r70 = regra70Info(p);
     final cs = Theme.of(context).colorScheme;
     final txt = cs.onSurface; final txt2 = cs.onSurfaceVariant;
     return Glass(child: SingleChildScrollView(child: Column(
@@ -35,22 +35,22 @@ class DetailCard extends StatelessWidget {
           child: Wrap(spacing: 6, children: p.apps.map((a) => Chip(
             label: Text({'kmv':'KMV','baratao':'Baratão','shellbox':'Shell Box'}[a] ?? a),
             visualDensity: VisualDensity.compact)).toList())),
-        if (p.precos.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text('Preços ANP${p.coleta != null ? ' · coleta ${p.coleta}' : ''}',
-            style: TextStyle(color: txt, fontWeight: FontWeight.w700)),
-          ...p.precos.entries.map((e) {
-            final m = medias[e.key];
-            final diff = m == null ? '' :
-              ' (${e.value <= m ? '-' : '+'}${brl((e.value - m).abs())} vs média)';
-            return Text('${fuelLabels[e.key] ?? e.key}: ${brl(e.value)}$diff',
-              style: TextStyle(color: txt2));
-          }),
-          if (r70 != null) Text(
-            'Regra dos 70%: etanol/gasolina = ${(r70 * 100).toStringAsFixed(0)}% — '
-            '${r70 <= 0.70 ? 'etanol compensa' : 'gasolina compensa'}',
-            style: TextStyle(color: Color(0xFF1FA463), fontWeight: FontWeight.w600)),
-        ],
+        // Preço por fonte, com a data da coleta de cada um: ANP é
+        // amostra do levantamento, Baratão é o preço no app — nunca
+        // um sob o título do outro.
+        if (p.precosAnp.isNotEmpty)
+          _secaoPrecos('Preços ANP (levantamento)', p.precosAnp,
+              txt, txt2, comMedia: true),
+        if (p.precosBaratao.isNotEmpty)
+          _secaoPrecos('Preço no app Baratão', p.precosBaratao, txt, txt2),
+        if (p.precosOutros.isNotEmpty)
+          _secaoPrecos('Outros preços', p.precosOutros, txt, txt2),
+        if (r70 != null) Padding(padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            'Regra dos 70% (${r70.fonteLabel}): etanol/gasolina = '
+            '${(r70.ratio * 100).toStringAsFixed(0)}% — '
+            '${r70.ratio <= 0.70 ? 'etanol compensa' : 'gasolina compensa'}',
+            style: TextStyle(color: Color(0xFF1FA463), fontWeight: FontWeight.w600))),
         if (p.motivos.isNotEmpty) ...[
           const SizedBox(height: 12),
           Text('Fiscalização ANP 2026 — motivo da autuação/interdição',
@@ -95,17 +95,45 @@ class DetailCard extends StatelessWidget {
         ]),
       ])));
   }
+  Widget _secaoPrecos(String titulo, Map<String, PrecoInfo> precos,
+      Color txt, Color txt2, {bool comMedia = false}) {
+    const ordem = ['gasolina', 'aditivada', 'etanol', 'diesel_s10', 'diesel_s500'];
+    final chaves = precos.keys.toList()
+      ..sort((a, b) {
+        final ia = ordem.indexOf(a), ib = ordem.indexOf(b);
+        if (ia >= 0 && ib >= 0) return ia.compareTo(ib);
+        if (ia >= 0) return -1;
+        if (ib >= 0) return 1;
+        return a.compareTo(b);
+      });
+    return Padding(padding: const EdgeInsets.only(top: 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(titulo, style: TextStyle(color: txt, fontWeight: FontWeight.w700)),
+        for (final k in chaves) Text(_linhaPreco(k, precos[k]!, comMedia),
+            style: TextStyle(color: txt2)),
+      ]));
+  }
+  String _linhaPreco(String comb, PrecoInfo info, bool comMedia) {
+    final data = fmtDataColeta(info.dataColeta);
+    final m = comMedia ? medias[comb] : null;
+    final diff = m == null ? '' :
+      ' (${info.preco <= m ? '-' : '+'}${brl((info.preco - m).abs())} vs média)';
+    return '${fuelLabels[comb] ?? comb}: ${brl(info.preco)}'
+        '${data != null ? ' · coleta $data' : ''}$diff';
+  }
   Widget _brandBadge(Posto p) {
-    const slugs = {'Ipiranga':'ipiranga','Vibra':'vibra','Raizen':'raizen',
-      'Ale':'ale','Rio Branco':'rio-branco','Nexta':'nexta',
-      'Ciapetro':'ciapetro','Petrobahia':'petrobahia'};
-    final slug = slugs[p.bandeira];
+    // Logos em assets/images/brands/; chave normalizada p/ casar
+    // "Raízen"/"RAIZEN"/"Rio Branco" com o arquivo. Sem logo, iniciais.
+    const slugs = {'ipiranga':'ipiranga','vibra':'vibra','raizen':'raizen',
+      'ale':'ale','rio branco':'rio-branco','nexta':'nexta',
+      'ciapetro':'ciapetro','petrobahia':'petrobahia'};
+    final slug = slugs[semAcento(p.bandeira.trim())];
     if (slug != null) {
       return ClipRRect(borderRadius: BorderRadius.circular(10),
         child: Image.asset('assets/images/brands/$slug.png', width: 44, height: 44,
           fit: BoxFit.contain, errorBuilder: (_, __, ___) => _initials(p)));
     }
-    if (p.bandeira == 'Bandeira Branca') {
+    if (semAcento(p.bandeira.trim()) == 'bandeira branca') {
       return const SizedBox(width: 44, height: 44,
         child: Icon(Icons.local_gas_station, color: Colors.grey, size: 32));
     }

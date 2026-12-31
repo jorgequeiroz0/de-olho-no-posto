@@ -20,7 +20,7 @@ Regras da rotina (ver tools/IMPORTACAO.md):
   - CNPJ normalizado para 14 dígitos; inválido aborta a geração.
   - Somente upserts; NUNCA DELETE — histórico de fiscalizações e preços
     de coletas anteriores é preservado.
-  - Fiscalização deduplicada por hash_evento=sha256(cnpj|periodo|descricao);
+  - Fiscalização deduplicada por hash_evento=sha256(cnpj|periodo|status); periodo_fim derivado do texto do período.
     preço por (cnpj, data_coleta, combustivel, fonte).
   - lat/lon (e anp_aut/bandeira_vinc) nulos NÃO apagam valor conhecido
     (COALESCE no UPDATE); posto novo sem coordenada entra com NULL.
@@ -44,7 +44,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_seed import (  # noqa: E402
-    STATUSES, br_date_to_iso, fiscalizacao_upsert, normalize_cnpj,
+    STATUSES, br_date_to_iso, fiscalizacao_upsert, normalize_cnpj, preco_float,
     parse_detalhe, posto_upsert, preco_upsert, sql_literal,
 )
 
@@ -71,7 +71,11 @@ def build_import(payload: dict, stamp: str) -> tuple[list[str], collections.Coun
             for combustivel, preco in precos.items():
                 if combustivel == "coleta":
                     continue
-                lines.append(preco_upsert(cnpj, data_coleta, combustivel, float(preco), fonte))
+                valor = preco_float(preco)
+                if valor is None:
+                    counts["precos_invalidos_ignorados"] += 1
+                    continue
+                lines.append(preco_upsert(cnpj, data_coleta, combustivel, valor, fonte))
                 counts["precos"] += 1
 
     for f in payload.get("fiscalizacoes") or []:
@@ -82,8 +86,12 @@ def build_import(payload: dict, stamp: str) -> tuple[list[str], collections.Coun
         counts["fiscalizacoes"] += 1
 
     for pr in payload.get("precos") or []:
+        valor = preco_float(pr["preco"])
+        if valor is None:
+            counts["precos_invalidos_ignorados"] += 1
+            continue
         lines.append(preco_upsert(normalize_cnpj(pr["cnpj"]), pr["data_coleta"],
-                                  pr["combustivel"], float(pr["preco"]), pr["fonte"]))
+                                  pr["combustivel"], valor, pr["fonte"]))
         counts["precos"] += 1
 
     batch_id = "import-" + hashlib.sha256(

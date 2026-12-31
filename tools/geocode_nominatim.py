@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -71,7 +72,7 @@ def main() -> int:
     # Leitura pela API pública via curl (resposta grande; urllib truncava).
     import subprocess as _sp
     out = _sp.run(["curl", "-s", "--retry", "5", "-A", UA,
-                   "https://postoanp.thermotime.workers.dev/api/postos"],
+                   os.environ.get("POSTOANP_API_URL", "https://postoanp.thermotime.workers.dev/api/postos?limit=10000")],
                   capture_output=True, timeout=300, check=True).stdout
     rows = json.loads(out)["postos"]
     missing = [p for p in rows if p["lat"] is None]
@@ -113,7 +114,11 @@ def main() -> int:
         if not found:
             counts["falha_sem_resultado"] += 1
             continue
-        lat, lon = float(found["lat"]), float(found["lon"])
+        try:
+            lat, lon = float(found["lat"]), float(found["lon"])
+        except (TypeError, ValueError, KeyError):
+            counts["falha_coordenada_invalida"] += 1
+            continue
         box = boxes.get((p["municipio"], p["uf"]))
         ok = False
         if box:

@@ -14,12 +14,18 @@ Posto mk(String cnpj, double lat, double lon,
         Map<String, double> precos = const {}}) =>
     Posto(nome: nome, cnpj: cnpj, bandeira: 'Vibra', endereco: 'Rua A',
         bairro: 'Centro', status: 'nao', lat: lat, lon: lon,
-        municipio: municipio, uf: uf, precos: precos);
+        municipio: municipio, uf: uf,
+        precos: precos.map((k, v) => MapEntry(
+            k, PrecoInfo(v, fonte: 'anp_2026_12_22',
+                dataColeta: '2026-12-22'))));
 
 class FakeRepo extends PostosRepository {
   List<Posto> bboxResult = [];
   List<Posto> municipioResult = [];
   List<Posto> buscaResult = [];
+  bool buscaTruncado = false;
+  Map<String, Map<String, double>> mediasPorMunicipio = {};
+  Completer<Map<String, double>>? mediasGate;
   int bboxCalls = 0;
   Completer<List<Posto>>? bboxGate;
   Object? bboxError;
@@ -31,9 +37,14 @@ class FakeRepo extends PostosRepository {
   }
   @override Future<List<Posto>> fetchMunicipio(String cidade,
       {String? uf}) async => municipioResult;
-  @override Future<List<Posto>> fetchBusca(String q) async => buscaResult;
+  @override Future<({List<Posto> postos, bool truncado})> fetchBusca(
+          String q) async =>
+      (postos: buscaResult, truncado: buscaTruncado);
   @override Future<Map<String, double>> fetchMedias(
-      {String? municipio, String? uf, BBox? bbox}) async => {};
+      {String? municipio, String? uf, BBox? bbox}) async {
+    if (mediasGate != null) return mediasGate!.future;
+    return mediasPorMunicipio[municipio] ?? {};
+  }
   @override Future<List<Posto>> carregarCacheLegado() async => [];
   @override Future<List<Posto>> carregarSeed() async =>
       [mk('99999999000199', -18.92, -48.28,
@@ -61,7 +72,7 @@ void main() {
       final c = mk('22222222000122', -18.9, -48.2);
       final m = mergePostos([a, c], [b]);
       expect(m.length, 2);
-      expect(m['11111111000111']!.precos['gasolina'], 5.9);
+      expect(m['11111111000111']!.precoDe('gasolina'), 5.9);
     });
     test('centroid/bounds/zoom de cidade', () {
       final ps = [mk('1', -17.74, -48.62), mk('2', -17.70, -48.58)];
@@ -198,7 +209,7 @@ void main() {
           precos: {'gasolina': 6.1})];
       await s.garantirArea(udi);
       expect(repo.bboxCalls, 2);
-      expect(s.todos.single.precos['gasolina'], 6.1);
+      expect(s.todos.single.precoDe('gasolina'), 6.1);
     });
 
     test('zoom aberto demais não baixa nada', () async {
@@ -264,5 +275,152 @@ void main() {
       expect(r2.tipo, TipoBusca.postos);
       expect(s.todos.length, 3);
     });
+
+    test('médias: troca de cidade limpa a média anterior', () async {
+      final repo = FakeRepo()
+        ..municipioResult = [
+          mk('11111111000111', -18.92, -48.28,
+              municipio: 'Uberlândia', uf: 'MG',
+              precos: {'gasolina': 6.50}),
+        ]
+        ..mediasPorMunicipio = {
+          'Uberlândia': {'gasolina': 6.50},
+          'Caldas Novas': {'gasolina': 5.90},
+        };
+      final s = AppState(repo);
+      await s.buscarRemoto('Uberlândia');
+      await Future<void>.delayed(Duration.zero);
+      expect(s.medias, {'gasolina': 6.50});
+
+      // Cidade nova com a média ainda em voo: nada da anterior.
+      repo.municipioResult = [
+        mk('22222222000122', -17.74, -48.62,
+            municipio: 'Caldas Novas', uf: 'GO'),
+      ];
+      final gate = Completer<Map<String, double>>();
+      repo.mediasGate = gate;
+      await s.buscarRemoto('Caldas Novas');
+      expect(s.mediasCarregando, isTrue);
+      expect(s.medias, isEmpty);
+      gate.complete({'gasolina': 5.90});
+      await Future<void>.delayed(Duration.zero);
+      expect(s.mediasCarregando, isFalse);
+      expect(s.medias, {'gasolina': 5.90});
+    });
+
+    test('médias: cidade sem média não herda a anterior', () async {
+      final repo = FakeRepo()
+        ..municipioResult = [
+          mk('11111111000111', -18.92, -48.28,
+              municipio: 'Uberlândia', uf: 'MG'),
+        ]
+        ..mediasPorMunicipio = {'Uberlândia': {'gasolina': 6.50}};
+      final s = AppState(repo);
+      await s.buscarRemoto('Uberlândia');
+      await Future<void>.delayed(Duration.zero);
+      expect(s.medias, {'gasolina': 6.50});
+      repo.municipioResult = [
+        mk('22222222000122', -17.74, -48.62,
+            municipio: 'Caldas Novas', uf: 'GO'),
+      ];
+      await s.buscarRemoto('Caldas Novas'); // API devolve {} p/ ela
+      await Future<void>.delayed(Duration.zero);
+      expect(s.medias, isEmpty);
+    });
+
+    test('sem coordenada: cache por município mescla na leitura',
+        () async {
+      final repo = FakeRepo()
+        ..municipioResult = [
+          mk('11111111000111', -17.74, -48.62,
+              municipio: 'Caldas Novas', uf: 'GO'),
+          const Posto(nome: 'Sem Coord', cnpj: '22222222000122',
+              bandeira: 'Vibra', endereco: 'Rua B', bairro: 'Centro',
+              status: 'nao', municipio: 'Caldas Novas', uf: 'GO'),
+        ];
+      final s = AppState(repo);
+      await s.buscarRemoto('Caldas Novas');
+      expect(s.todos.length, 2);
+
+      // Sessão nova, só com o cache: bbox traz o com coordenada e o
+      // sem-coordenada volta do cache por município p/ a lista.
+      final repo2 = FakeRepo()
+        ..bboxResult = [
+          mk('11111111000111', -17.74, -48.62,
+              municipio: 'Caldas Novas', uf: 'GO'),
+        ];
+      final s2 = AppState(repo2);
+      await s2.garantirArea(const BBox(-48.75, -17.85, -48.5, -17.65));
+      expect(s2.todos.map((p) => p.cnpj),
+          containsAll(['11111111000111', '22222222000122']));
+      expect(
+          s2.todos.firstWhere((p) => p.cnpj == '22222222000122').temCoords,
+          isFalse);
+      // Direto no cache, chave sem acento/caixa.
+      final hit = await repo2.cache.lerSemCoord('caldas novas', 'go');
+      expect(hit!.postos.single.cnpj, '22222222000122');
+    });
+
+    test('busca por cidade não baixa a área de novo por bbox', () async {
+      final repo = FakeRepo()
+        ..municipioResult = [
+          mk('11111111000111', -17.74, -48.62,
+              municipio: 'Caldas Novas', uf: 'GO'),
+          mk('22222222000122', -17.75, -48.63,
+              municipio: 'Caldas Novas', uf: 'GO'),
+        ];
+      final s = AppState(repo);
+      await s.buscarRemoto('Caldas Novas');
+      // Movimento do mapa p/ a cidade (debounce) — suprimido 1 vez.
+      await s.garantirArea(const BBox(-48.75, -17.85, -48.5, -17.65));
+      expect(repo.bboxCalls, 0);
+      // Próxima carga na área volta ao normal (células p/ cache).
+      repo.bboxResult = repo.municipioResult;
+      await s.garantirArea(const BBox(-48.75, -17.85, -48.5, -17.65));
+      expect(repo.bboxCalls, 1);
+    });
+
+    test('busca truncada sobe flag e aviso', () async {
+      final repo = FakeRepo()
+        ..buscaResult = [mk('11111111000111', -18.9, -48.2, nome: 'Central')]
+        ..buscaTruncado = true;
+      final s = AppState(repo);
+      final r = await s.buscarRemoto('central');
+      expect(r.truncado, isTrue);
+      expect(r.mensagem, contains('resultados truncados, refine a busca'));
+      expect(s.buscaTruncada, isTrue);
+    });
+
+    test('falha ao gravar cache não esconde a área buscada', () async {
+      final repo = FakeRepo()
+        ..bboxResult = [mk('11111111000111', -18.92, -48.28,
+            municipio: 'Uberlândia', uf: 'MG')];
+      final s = AppState(_RepoCacheQuebrado(repo));
+      await s.garantirArea(udi);
+      expect(s.todos.length, 1);
+      expect(s.origem, 'api');
+      expect(s.erro, isNull);
+    });
   });
+}
+
+
+class _CacheQuebrado extends AreaCache {
+  @override Future<void> gravar(GridCell cell, List<Posto> postos,
+      {DateTime? agora}) async =>
+      throw StateError('quota do localStorage estourada');
+  @override Future<void> gravarSemCoord(String municipio, String? uf,
+      List<Posto> postos, {DateTime? agora}) async =>
+      throw StateError('quota do localStorage estourada');
+}
+
+/// Mesmo FakeRepo, mas com cache cuja gravação sempre falha.
+class _RepoCacheQuebrado extends PostosRepository {
+  final FakeRepo _inner;
+  _RepoCacheQuebrado(this._inner) : super(cache: _CacheQuebrado());
+  @override Future<List<Posto>> fetchBBox(BBox bbox) =>
+      _inner.fetchBBox(bbox);
+  @override Future<Map<String, double>> fetchMedias(
+          {String? municipio, String? uf, BBox? bbox}) async =>
+      {};
 }

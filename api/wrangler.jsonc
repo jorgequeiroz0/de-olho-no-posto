@@ -1,0 +1,19 @@
+{
+  // Worker `postoanp` (produção): https://postoanp.thermotime.workers.dev
+  // O wrangler.toml ao lado descreve o Pages antigo; deploy do Worker é
+  // sempre com este arquivo: npx wrangler deploy --config wrangler.jsonc
+  // (ou ./deploy.sh). Secret IMPORT_TOKEN fica no Worker, nunca aqui:
+  //   npx wrangler secret put IMPORT_TOKEN --config wrangler.jsonc
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "postoanp",
+  "main": "worker-entry.js",
+  "compatibility_date": "2025-01-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "postos-uberlandia-anp",
+      "database_id": "ca78616c-0486-41b4-ad36-6a15f9691ecb"
+    }
+  ]
+}

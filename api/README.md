@@ -5,7 +5,7 @@ Deploy atual: Worker `postoanp` em https://postoanp.thermotime.workers.dev
 `postos-uberlandia-anp-api` segue no ar até ser desligado).
 
 Functions em `functions/api/`, banco D1 `postos-uberlandia-anp` com binding `DB`
-(ver `wrangler.toml`). Leitura é pública e sem credenciais; escrita só via
+(ver `wrangler.jsonc`; o `wrangler.toml` descreve o Pages antigo). Leitura é pública e sem credenciais; escrita só via
 `POST /api/import` com Bearer token de secret do servidor. CORS liberado
 (`Access-Control-Allow-Origin: *`) para preview (`*.pages.dev`), produção e
 dev local — CORS não substitui o token do import.
@@ -13,9 +13,10 @@ dev local — CORS não substitui o token do import.
 ## Endpoints
 
 ### `GET /api/postos`
-Lista de postos com **status corrente** (status da fiscalização mais recente;
-fallback: status agregado gravado em `postos`) e **último preço por
-combustível** (maior `data_coleta`).
+Lista de postos com **status corrente** (status da fiscalização com maior
+`periodo_fim`, a data do evento — não a ordem de importação; fallback:
+status agregado gravado em `postos`) e **último preço por combustível**
+(maior `data_coleta`).
 
 Filtros opcionais (combináveis):
 
@@ -23,18 +24,22 @@ Filtros opcionais (combináveis):
   caixa (`400` se inválido: formato, fora do globo ou min ≥ max);
 - `?municipio=&uf=` — cidade sem acento/caixa (`uberlandia` acha
   Uberlândia); sem match exato, aceita substring (`caldas` acha
-  Caldas Novas). Linhas legadas com `municipio NULL` contam como
-  Uberlândia/MG até o backfill;
-- `?q=` (nome/endereço/CNPJ), `?bandeira=`, `?bairro=`,
+  Caldas Novas);
+- `?q=` (nome/município/bairro/endereço/CNPJ, sem acento/caixa via coluna
+  `nome_norm`; `%`, `_` e `\` são literais, não curingas),
+  `?bandeira=`, `?bairro=` (exato, sem acento/caixa),
   `?status=grave|formal|limpo|nao`, `?app=kmv|baratao|shellbox`;
 - `?limit=N` (1..20000) — teto de resultados; resposta ganha
   `"truncado": true` quando corta.
 
-Sem parâmetros: todos os postos (compat com clientes antigos) — o app
-novo sempre manda `bbox` ou `municipio`. Preços e fiscalizações são
-buscados com join no mesmo filtro (escopados à área/cidade, não à
-tabela inteira). GETs respondem com
-`Cache-Control: public, max-age=300, stale-while-revalidate=3600`.
+Sem `bbox` nem `municipio` (e sem `limit` explícito), o teto padrão é
+**2000** com `"truncado": true` quando corta — a chamada pública não
+devolve mais o estado inteiro. Com `bbox`/`municipio` e sem `limit`, vem
+tudo do escopo. Preços e fiscalizações são buscados com join no mesmo
+filtro (escopados à área/cidade, não à tabela inteira). GETs respondem com
+`Cache-Control: public, max-age=300, stale-while-revalidate=3600`; a
+compressão (gzip/zstd) é da borda do Cloudflare, conforme o
+`Accept-Encoding` do cliente.
 
 ```json
 { "total": 1, "postos": [{
@@ -55,8 +60,8 @@ posto sem marcador no mapa.
 
 ### `GET /api/postos/:cnpj`
 Detalhe (CNPJ com ou sem pontuação) + histórico de fiscalizações
-(mais recente primeiro, `interdicao_cautelar` booleano) + série de preços
-(`precos` cronológica e `precos_por_combustivel` agrupada).
+(mais recente primeiro por `periodo_fim`, `interdicao_cautelar` booleano)
++ série de preços (`precos`, cronológica).
 `400` CNPJ inválido, `404` não encontrado.
 
 ### `GET /api/medias`
@@ -90,39 +95,54 @@ configurado o endpoint responde `503`, token errado `401`).
                "apps": ["kmv", "baratao"], "status": "limpo",
                "detalhes": ["05/01 a 09/01/2027: fiscalizado, sem auto/interdição/apreensão"],
                "precos": { "gasolina": 6.11, "coleta": "05/01/2027" } }],
-  "fiscalizacoes": [{ "cnpj": "...", "periodo": "...", "descricao": "...", "status": "grave" }],
+  "fiscalizacoes": [{ "cnpj": "...", "periodo": "05/01 a 09/01/2027",
+                      "periodo_fim": "2027-01-09", "descricao": "...", "status": "grave" }],
   "precos": [{ "cnpj": "...", "data_coleta": "2027-01-05",
                "combustivel": "gasolina", "preco": 6.49, "fonte": "anp_2027_01_05" }] }
 ```
 
 Resposta: `{ "batch_id": "...", "linhas_novas": N, "linhas_atualizadas": M }`.
+Validação: `lat` −90..90, `lon` −180..180, `preco` finito positivo,
+`data_coleta`/`periodo_fim` ISO de verdade (`periodo_fim` é opcional —
+sem ele, é derivado do texto de `periodo`); inválido responde `400` com a
+causa, falha do D1 responde `500` em JSON. A escrita vai em fatias de 100
+statements por `batch()`.
+Chave do evento: `hash_evento = sha256(cnpj|periodo|status)` — redação
+corrigida da `descricao` atualiza a linha; o status entra porque há
+eventos legítimos do mesmo CNPJ+período com status diferentes.
 Regras (CNPJ normalizado, nunca apagar histórico, chaves naturais,
 lat/lon nulos seguros): `tools/IMPORTACAO.md`. Alternativa offline equivalente:
 `tools/import_incremental.py`.
 
 ## Deploy
 
-O Worker `postoanp` já está publicado (ver topo). Redeploy: bundle do
-`worker-entry.js` (esbuild) e upload do script preservando os bindings
-`DB` (D1) e o secret `IMPORT_TOKEN` (`keep_bindings: ["secret_text"]`).
-Os passos abaixo são o setup original do zero (Pages/D1).
+Worker `postoanp`, config em `wrangler.jsonc` (nome, `worker-entry.js`,
+binding D1 `DB`). Redeploy a partir da raiz do repositório:
 
 ```bash
-cd postos-uberlandia-anp
+cd api
+./deploy.sh   # node --check + testes + wrangler deploy + smoke de leitura
+# equivalente manual: npx wrangler deploy --config wrangler.jsonc
+```
 
-# 1. Criar o D1 e preencher database_id em api/wrangler.toml
+Requer wrangler autenticado (`npx wrangler login`). O secret
+`IMPORT_TOKEN` fica no Worker e é preservado pelo deploy; p/ definir ou
+rotacionar: `npx wrangler secret put IMPORT_TOKEN --config wrangler.jsonc`
+(valor nunca vai p/ o cliente/git). Testes da API (D1 mockado, sem
+dependências): `npm test` em `api/`.
+
+Setup original do zero (D1 + Pages antigo, referência histórica):
+
+```bash
+# 1. Criar o D1 e preencher database_id em api/wrangler.jsonc
 wrangler d1 create postos-uberlandia-anp
 
 # 2. Schema + seed (idempotentes; podem rodar de novo sem duplicar)
 wrangler d1 execute postos-uberlandia-anp --remote --file=api/schema.sql
 wrangler d1 execute postos-uberlandia-anp --remote --file=api/seed.sql
 
-# 3. Secret do import (valor definido por você; nunca vai p/ o cliente/git)
-wrangler pages secret put IMPORT_TOKEN --project-name postos-uberlandia-anp
-
-# 4. Publicar o Pages (ajustar pages_build_output_dir no wrangler.toml
-#    para a pasta de build do app ao integrar o frontend)
-cd api && wrangler pages deploy
+# 3. Secret do import
+cd api && npx wrangler secret put IMPORT_TOKEN --config wrangler.jsonc
 ```
 
 Dev local:

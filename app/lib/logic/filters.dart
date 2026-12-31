@@ -34,19 +34,39 @@ List<Posto> aplicarFiltros(List<Posto> postos, Filtros f) {
   }).toList();
   final c = f.combustivel;
   if (c != null) {
+    // Menor preço primeiro, qualquer que seja a fonte (o rótulo da
+    // fonte vai junto no marcador/lista p/ não passar Baratão por ANP).
     out = out.where((p) => p.precos.containsKey(c)).toList()
-      ..sort((a, b) => a.precos[c]!.compareTo(b.precos[c]!));
+      ..sort((a, b) => a.precoDe(c)!.compareTo(b.precoDe(c)!));
   }
   return out;
 }
-Map<String, double> mediasAnp(List<Posto> postos) {
+/// Média local de fallback: SÓ preços do levantamento ANP — misturar
+/// Baratão na mesma média distorcia a comparação do card.
+Map<String, double> mediasAnp(Iterable<Posto> postos) {
   final soma = <String, double>{}, n = <String, int>{};
-  for (final p in postos) { p.precos.forEach((k, v) {
-    soma[k] = (soma[k] ?? 0) + v; n[k] = (n[k] ?? 0) + 1; }); }
+  for (final p in postos) {
+    p.precos.forEach((k, v) {
+      if (!v.ehAnp) return;
+      soma[k] = (soma[k] ?? 0) + v.preco;
+      n[k] = (n[k] ?? 0) + 1;
+    });
+  }
   return soma.map((k, v) => MapEntry(k, v / n[k]!));
 }
-double? regra70(Posto p) {
-  final e = p.precos['etanol'], g = p.precos['gasolina'];
-  if (e == null || g == null || g == 0) return null;
-  return e / g;
+/// Regra dos 70% com etanol e gasolina da MESMA fonte (ANP de
+/// preferência; senão Baratão). Misturar fontes compara coletas e
+/// metodologias diferentes.
+({double ratio, String fonteLabel})? regra70Info(Posto p) {
+  for (final anp in [true, false]) {
+    final e = p.precos['etanol'], g = p.precos['gasolina'];
+    if (e == null || g == null || g.preco == 0) return null;
+    final ok = anp ? (e.ehAnp && g.ehAnp) : (e.ehBaratao && g.ehBaratao);
+    if (ok) {
+      return (ratio: e.preco / g.preco,
+          fonteLabel: anp ? 'ANP' : 'Baratão');
+    }
+  }
+  return null;
 }
+double? regra70(Posto p) => regra70Info(p)?.ratio;

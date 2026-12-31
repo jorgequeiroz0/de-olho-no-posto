@@ -12,21 +12,17 @@ export async function onRequestGet({ params, env }) {
   ).bind(cnpj).first();
   if (!row) return json({ erro: "posto não encontrado" }, 404);
 
+  // Mais recente primeiro pela data do período (id desempata).
   const { results: fiscalizacoes } = await env.DB.prepare(`
-    SELECT id, periodo, status, interdicao_cautelar, descricao, created_at
-    FROM fiscalizacoes WHERE cnpj = ? ORDER BY id DESC`).bind(cnpj).all();
+    SELECT id, periodo, periodo_fim, status, interdicao_cautelar, descricao,
+           created_at
+    FROM fiscalizacoes WHERE cnpj = ?
+    ORDER BY periodo_fim IS NULL, periodo_fim DESC, id DESC`).bind(cnpj).all();
 
   const { results: precos } = await env.DB.prepare(`
     SELECT combustivel, preco, data_coleta, fonte
     FROM precos_anp WHERE cnpj = ?
     ORDER BY data_coleta ASC, combustivel ASC, id ASC`).bind(cnpj).all();
-
-  const precosPorCombustivel = {};
-  for (const pr of precos) {
-    (precosPorCombustivel[pr.combustivel] ??= []).push({
-      preco: pr.preco, data_coleta: pr.data_coleta, fonte: pr.fonte,
-    });
-  }
 
   return json({
     posto: postoOut(row),
@@ -34,6 +30,5 @@ export async function onRequestGet({ params, env }) {
       ...f, interdicao_cautelar: Boolean(f.interdicao_cautelar),
     })),
     precos,
-    precos_por_combustivel: precosPorCombustivel,
   }, 200, { cache: true });
 }

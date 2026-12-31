@@ -1,5 +1,1 @@
-{
-  "name": "postos-uberlandia-anp-api",
-  "private": true,
-  "type": "module"
-}
+{"name":"postos-uberlandia-anp-api","private":true,"scripts":{"check":"node --check worker-entry.js && node --check functions/api/_utils.js && node --check functions/api/postos.js && node --check functions/api/medias.js && node --check functions/api/import.js && node --check 'functions/api/postos/[cnpj].js'","deploy":"./deploy.sh","test":"node --test test/*.test.js"},"type":"module"}

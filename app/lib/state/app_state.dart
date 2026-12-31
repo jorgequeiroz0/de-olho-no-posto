@@ -30,17 +30,42 @@ class AppState extends ChangeNotifier {
   bool carregandoArea = false;
   bool buscando = false;
   bool precisaAproximar = false;
+  bool buscaTruncada = false; // última busca textual bateu no teto da API
+  bool mediasCarregando = false; // escopo novo, média ainda não chegou
   String? municipioAtual, ufAtual;
   Map<String, double> _mediasApi = {};
   String? _mediasEscopo;
+  String? _mediasEmVoo; // escopo com fetch de médias em andamento
+  bool _mediasPronta = false; // fetch do escopo atual já concluiu
   BBox? _ultimoBBox;
   int _geracao = 0; // descarta resposta de área que já não é a atual
+  // Busca por cidade já baixou o município inteiro; o movimento do mapa
+  // p/ lá dispararia um fetch por bbox da mesma área. Suprime só a
+  // primeira carga cuja caixa intersecta a cidade, por até 10 s.
+  BBox? _suprimirBBoxEm;
+  DateTime? _suprimirBBoxAte;
 
   List<Posto> get todos => _porCnpj.values.toList();
   List<Posto> get visiveis => aplicarFiltros(todos, filtros);
-  // Média da API escopada à cidade/área; sem ela, média local do carregado.
-  Map<String, double> get medias =>
-      _mediasApi.isNotEmpty ? _mediasApi : mediasAnp(todos);
+  // Média da API escopada à cidade/área. Enquanto a média do escopo
+  // novo carrega, devolve vazio (UI mostra "carregando") — nunca a
+  // média da cidade anterior. Sem média da API, média local ANP só
+  // dos postos do escopo atual (não da sessão inteira).
+  Map<String, double> get medias {
+    if (mediasCarregando) return const {};
+    if (_mediasApi.isNotEmpty) return _mediasApi;
+    if (municipioAtual != null) {
+      return mediasAnp(todos.where((p) =>
+          p.municipio == municipioAtual &&
+          (ufAtual == null || p.uf == ufAtual)));
+    }
+    final bbox = _ultimoBBox;
+    if (bbox != null) {
+      return mediasAnp(todos.where(
+          (p) => p.temCoords && bbox.contem(p.lat!, p.lon!)));
+    }
+    return mediasAnp(todos);
+  }
   List<String> get bandeiras =>
       (todos.map((p) => p.bandeira).where((b) => b.isNotEmpty).toSet().toList()
         ..sort());
@@ -63,6 +88,71 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  String? _escopoMedias() {
+    if (municipioAtual != null) return 'mun:$municipioAtual/$ufAtual';
+    final bbox = _ultimoBBox;
+    if (bbox == null) return null;
+    // Escopo por células da grade: pan pequeno não troca o escopo.
+    final cells = cellsIntersecting(bbox).map((c) => c.key).toList()
+      ..sort();
+    return 'cells:${cells.join(',')}';
+  }
+
+  /// Se o escopo das médias mudou, zera a média anterior na hora —
+  /// ela não pode aparecer como se fosse da cidade/área nova.
+  void _sincronizarEscopoMedias() {
+    final escopo = _escopoMedias();
+    if (escopo == _mediasEscopo) return;
+    _mediasEscopo = escopo;
+    _mediasApi = {};
+    _mediasPronta = false;
+    mediasCarregando = escopo != null;
+  }
+
+  // Cache é best-effort: quota cheia (localStorage no navegador) não
+  // pode esconder a área que a rede acabou de entregar.
+  Future<void> _gravarCache(Future<void> Function() gravar) async {
+    try {
+      await gravar();
+    } catch (_) {/* sem cache desta vez; a tela já tem os dados */}
+  }
+
+  /// Grava os sem-coordenada por município/UF. Com [mesclar], soma aos
+  /// já cacheados (busca textual é parcial); sem, substitui (busca por
+  /// cidade é o município inteiro).
+  Future<void> _cachearSemCoord(Iterable<Posto> postos,
+      {bool mesclar = false}) async {
+    final porCidade = <(String, String?), List<Posto>>{};
+    for (final p in postos) {
+      if (!p.temCoords && p.municipio != null) {
+        porCidade.putIfAbsent((p.municipio!, p.uf), () => []).add(p);
+      }
+    }
+    for (final e in porCidade.entries) {
+      await _gravarCache(() async {
+        var lista = e.value;
+        if (mesclar) {
+          final atual = await _repo.cache.lerSemCoord(e.key.$1, e.key.$2);
+          if (atual != null) {
+            lista = mergePostos(atual.postos, lista).values.toList();
+          }
+        }
+        await _repo.cache.gravarSemCoord(e.key.$1, e.key.$2, lista);
+      });
+    }
+  }
+
+  /// Mescla os sem-coordenada cacheados da cidade atual p/ eles
+  /// seguirem na lista (sem marcador), inclusive offline/expirados.
+  Future<void> _mesclarSemCoordCache() async {
+    final mun = municipioAtual;
+    if (mun == null) return;
+    try {
+      final hit = await _repo.cache.lerSemCoord(mun, ufAtual);
+      if (hit != null) _mesclar(hit.postos);
+    } catch (_) {/* cache ilegível = sem sem-coordenada */}
+  }
+
   /// Garante os postos da caixa visível: lê as células do cache (frescas
   /// ou expiradas, p/ mostrar algo já), busca na API só as células que
   /// faltam/expiraram num único bbox alinhado à grade e mescla por CNPJ.
@@ -77,6 +167,23 @@ class AppState extends ChangeNotifier {
       return;
     }
     precisaAproximar = false;
+    // Movimento do mapa logo após busca por cidade: o município já
+    // veio inteiro, não baixa a mesma área de novo por bbox.
+    final suprimir = _suprimirBBoxEm;
+    if (suprimir != null &&
+        _suprimirBBoxAte != null &&
+        DateTime.now().isBefore(_suprimirBBoxAte!) &&
+        bbox.intersecta(suprimir)) {
+      _suprimirBBoxEm = null;
+      _suprimirBBoxAte = null;
+      _geracao++;
+      carregandoArea = false;
+      loadState = LoadState.ready;
+      _sincronizarEscopoMedias();
+      notifyListeners();
+      unawaited(_atualizarMedias());
+      return;
+    }
     final cells = cellsIntersecting(bbox);
     final agora = DateTime.now();
     final faltam = <GridCell>[];
@@ -92,6 +199,8 @@ class AppState extends ChangeNotifier {
       }
     }
     _atualizarCidadeAtual(bbox);
+    await _mesclarSemCoordCache();
+    _sincronizarEscopoMedias();
     if (faltam.isEmpty) {
       _geracao++;
       carregandoArea = false;
@@ -104,27 +213,9 @@ class AppState extends ChangeNotifier {
     final geracao = ++_geracao;
     carregandoArea = true;
     notifyListeners();
+    List<Posto> remotos;
     try {
-      final uniao = bboxOfCells(faltam);
-      final remotos = await _repo.fetchBBox(uniao);
-      // Grava cada célula da união (resposta cobre a união inteira, então
-      // célula sem posto na resposta é célula vazia de verdade). Mesmo
-      // resposta "velha" (usuário já moveu o mapa) vale p/ o cache; só
-      // não mexe na tela nem no conjunto em memória.
-      final porCelula = <GridCell, List<Posto>>{
-        for (final c in cellsIntersecting(uniao)) c: []
-      };
-      for (final p in remotos) {
-        if (p.temCoords) porCelula[cellFor(p.lat!, p.lon!)]?.add(p);
-      }
-      for (final e in porCelula.entries) {
-        await _repo.cache.gravar(e.key, e.value);
-      }
-      if (geracao != _geracao) return;
-      _mesclar(remotos);
-      _atualizarCidadeAtual(bbox);
-      origem = 'api';
-      erro = null;
+      remotos = await _repo.fetchBBox(bboxOfCells(faltam));
     } catch (e) {
       if (geracao != _geracao) return;
       erro = e.toString();
@@ -143,32 +234,67 @@ class AppState extends ChangeNotifier {
       } else {
         origem = 'cache (offline)';
       }
-    } finally {
-      if (geracao == _geracao) {
-        carregandoArea = false;
-        loadState = LoadState.ready;
-        notifyListeners();
-        unawaited(_atualizarMedias());
-      }
+      await _mesclarSemCoordCache();
+      _sincronizarEscopoMedias();
+      carregandoArea = false;
+      loadState = LoadState.ready;
+      notifyListeners();
+      unawaited(_atualizarMedias());
+      return;
     }
+    // Fora do try da rede: gravar cache pode falhar (quota) sem
+    // esconder a área buscada. Mesmo resposta "velha" (usuário já
+    // moveu o mapa) vale p/ o cache; só não mexe na tela.
+    final uniao = bboxOfCells(faltam);
+    final porCelula = <GridCell, List<Posto>>{
+      for (final c in cellsIntersecting(uniao)) c: []
+    };
+    for (final p in remotos) {
+      if (p.temCoords) porCelula[cellFor(p.lat!, p.lon!)]?.add(p);
+    }
+    for (final e in porCelula.entries) {
+      await _gravarCache(() => _repo.cache.gravar(e.key, e.value));
+    }
+    await _cachearSemCoord(remotos, mesclar: true);
+    if (geracao != _geracao) return;
+    _mesclar(remotos);
+    _atualizarCidadeAtual(bbox);
+    await _mesclarSemCoordCache();
+    _sincronizarEscopoMedias();
+    origem = 'api';
+    erro = null;
+    carregandoArea = false;
+    loadState = LoadState.ready;
+    notifyListeners();
+    unawaited(_atualizarMedias());
   }
 
   Future<void> _atualizarMedias() async {
-    final escopo = municipioAtual != null
-        ? 'mun:$municipioAtual/$ufAtual'
-        : (_ultimoBBox != null ? 'bbox:${_ultimoBBox!.toApiParam()}' : null);
-    if (escopo == null || escopo == _mediasEscopo) return;
-    _mediasEscopo = escopo;
+    _sincronizarEscopoMedias();
+    final escopo = _mediasEscopo;
+    if (escopo == null) {
+      mediasCarregando = false;
+      return;
+    }
+    if (_mediasPronta || _mediasEmVoo == escopo) return;
+    mediasCarregando = true;
+    _mediasEmVoo = escopo;
     try {
       final m = await _repo.fetchMedias(
           municipio: municipioAtual, uf: ufAtual, bbox: _ultimoBBox);
       if (_mediasEscopo != escopo) return; // escopo mudou no caminho
-      if (m.isNotEmpty) {
-        _mediasApi = m;
+      // Lista vazia = sem média neste escopo: fica o fallback local
+      // escopado, nunca a média da cidade anterior.
+      _mediasApi = m;
+      _mediasPronta = true;
+    } catch (_) {
+      if (_mediasEscopo == escopo) _mediasEscopo = null; // tenta de novo
+    } finally {
+      if (_mediasEmVoo == escopo) _mediasEmVoo = null;
+      if (_mediasEscopo == escopo || _mediasEscopo == null) {
+        mediasCarregando = false;
         notifyListeners();
       }
-    } catch (_) {
-      _mediasEscopo = null; // tenta de novo na próxima área
     }
   }
 
@@ -179,6 +305,7 @@ class AppState extends ChangeNotifier {
       return const ResultadoBusca(TipoBusca.nenhum, mensagem: '');
     }
     buscando = true;
+    buscaTruncada = false;
     notifyListeners();
     try {
       final (cidade: cidade, uf: uf) = parseCidadeUf(q);
@@ -193,12 +320,29 @@ class AppState extends ChangeNotifier {
         final dom = municipioDominante(daCidade);
         municipioAtual = dom?.municipio ?? cidade;
         ufAtual = dom?.uf ?? uf;
+        // Escopo novo: média da cidade anterior some já, não quando a
+        // resposta chegar.
         _mediasEscopo = null;
+        _mediasApi = {};
+        mediasCarregando = true;
         // Limpa o texto: ele filtraria os postos da própria cidade.
         filtros = filtros.copyWith(busca: '');
         origem = 'api';
         loadState = LoadState.ready;
         final d = destinoPara(daCidade);
+        // O mapa vai se mover p/ a cidade: não baixar a área de novo.
+        final bounds = boundsOf(daCidade);
+        if (bounds != null) {
+          _suprimirBBoxEm = bounds.expandir(0.25);
+          _suprimirBBoxAte =
+              DateTime.now().add(const Duration(seconds: 10));
+        }
+        await _cachearSemCoord(daCidade);
+        if (!daCidade.any((p) => !p.temCoords)) {
+          // Cidade sem sem-coordenada agora: limpa entrada velha.
+          await _gravarCache(() => _repo.cache
+              .gravarSemCoord(municipioAtual!, ufAtual, const []));
+        }
         unawaited(_atualizarMedias());
         return ResultadoBusca(TipoBusca.cidade,
             lat: d?.lat, lon: d?.lon, zoom: d?.zoom,
@@ -207,17 +351,22 @@ class AppState extends ChangeNotifier {
             mensagem: '${daCidade.length} postos em $cidadeAtual');
       }
       final achados = await _repo.fetchBusca(q);
-      if (achados.isNotEmpty) {
-        _mesclar(achados);
+      buscaTruncada = achados.truncado;
+      if (achados.postos.isNotEmpty) {
+        _mesclar(achados.postos);
         origem = 'api';
         loadState = LoadState.ready;
-        final d = destinoPara(achados);
+        await _cachearSemCoord(achados.postos, mesclar: true);
+        final d = destinoPara(achados.postos);
         return ResultadoBusca(TipoBusca.postos,
             lat: d?.lat, lon: d?.lon, zoom: d?.zoom,
-            total: achados.length,
-            mensagem: '${achados.length} posto(s) encontrados');
+            total: achados.postos.length,
+            truncado: achados.truncado,
+            mensagem: '${achados.postos.length} posto(s) encontrados'
+                '${achados.truncado ? ' — resultados truncados, refine a busca' : ''}');
       }
       return ResultadoBusca(TipoBusca.nenhum,
+          truncado: achados.truncado,
           mensagem: 'Nada encontrado para "$q"');
     } catch (e) {
       return ResultadoBusca(TipoBusca.nenhum,

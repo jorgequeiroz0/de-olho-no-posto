@@ -26,7 +26,7 @@ a API exibe o status da fiscalização mais recente.
 
 Idempotência / preservação:
   - só upserts, nunca DELETE; fiscalização por hash_evento
-    sha256(cnpj|periodo|descricao), preço por (cnpj,data,combustível,fonte);
+    sha256(cnpj|periodo|status), preço por (cnpj,data,combustível,fonte);
   - evento já existente p/ o mesmo CNPJ+período (datas) não é reimportado,
     mesmo se o texto do período/descrição diferir do seed original;
   - update de posto preserva nome/bandeira/endereço/bairro/apps/status/
@@ -49,6 +49,8 @@ import argparse
 import collections
 import hashlib
 import json
+import os
+import time
 import re
 import subprocess
 import sys
@@ -60,11 +62,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = ROOT / "data-raw"
-D1_ID = "ca78616c-0486-41b4-ad36-6a15f9691ecb"
+RAW = Path(os.environ.get("POSTOS_DATA_RAW", ROOT / "data-raw"))
+D1_ID = os.environ.get("POSTOS_D1_ID", "ca78616c-0486-41b4-ad36-6a15f9691ecb")
 UA = {"User-Agent": "Mozilla/5.0 (postos-uberlandia-anp import_mg)"}
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_seed import hash_evento, sql_literal  # noqa: E402
+from build_seed import hash_evento, nome_norm, periodo_fim_iso, preco_float, sql_literal  # noqa: E402
 
 GRAVE_RE = re.compile(
     r"fora d[ae] especifica|aferi[cç][aã]o irregular|bomba baixa|"
@@ -79,10 +81,21 @@ FUEL_MAP = {"GASOLINA": "gasolina", "GASOLINA COMUM": "gasolina",
 WORST = {"nao": 0, "limpo": 1, "formal": 2, "grave": 3}
 
 
-def fetch(url: str, dest: Path | None = None) -> bytes:
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = r.read()
+def fetch(url: str, dest: Path | None = None, tentativas: int = 3) -> bytes:
+    ultimo = None
+    for i in range(tentativas):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+            break
+        except Exception as e:  # falha temporária de rede/portal
+            ultimo = e
+            if i + 1 < tentativas:
+                time.sleep(2 ** i)
+    else:
+        raise ultimo
+    time.sleep(0.3)  # pausa entre requisições ao portal
     if dest:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
@@ -111,7 +124,7 @@ def d1(sql: str):
         "async () => { const r = await cloudflare.request({method:'POST',"
         f"path:`/accounts/${{accountId}}/d1/database/{D1_ID}/query`,"
         f"body:{{sql:{json.dumps(sql)}}}}}); return r.result; }}")
-    r = subprocess.run(["/opt/hatch/bin/cloudflare", "execute",
+    r = subprocess.run([os.environ.get("CLOUDFLARE_CLI", "/opt/hatch/bin/cloudflare"), "execute",
                         "--arguments-json",
                         json.dumps({"code": code, "truncate": False})],
                        capture_output=True, text=True, timeout=300)
@@ -272,10 +285,7 @@ def _periodo_span(a, b, fim, parts):
             ini = date(fim.year - 1, ini.month, ini.day)
     else:
         ini = datetime.strptime(a, "%d/%m/%Y").date()
-    try:
-        return f"{a} a {b}", (ini, fim)
-    except ValueError:
-        return (text or "").strip(), None
+    return f"{a} a {b}", (ini, fim)
 
 
 def classify(auto: str, motivo: str, interd: str, apreensao: str) -> str:
@@ -285,6 +295,17 @@ def classify(auto: str, motivo: str, interd: str, apreensao: str) -> str:
     if sim(auto):
         return "grave" if GRAVE_RE.search(motivo or "") else "formal"
     return "limpo"
+
+
+def _colunas(header, nomes: dict, fallback: dict) -> dict:
+    """Índice por nome do cabeçalho (sem acento/caixa); fallback posicional."""
+    heads = [norm(c or "") for c in header]
+    out = {}
+    for key, candidatos in nomes.items():
+        idx = next((i for i, h in enumerate(heads)
+                    if any(h == c or h.startswith(c) for c in candidatos)), None)
+        out[key] = idx if idx is not None else fallback.get(key)
+    return out
 
 
 def parse_fiscalizacao(sheets: list[Path], cnpjs: set[str]):
@@ -312,13 +333,24 @@ def parse_fiscalizacao(sheets: list[Path], cnpjs: set[str]):
             print(f"  planilha sem cabeçalho CNPJ: {sheet.name}")
             continue
         periods.append((periodo, sheet.name))
+        col = _colunas(rows[hdr], {
+            "cnpj": ("CNPJ",), "cidade": ("MUNICIPIO", "CIDADE"),
+            "uf": ("UF", "ESTADO"), "tipo": ("TIPO", "SEGMENTO", "ATIVIDADE"),
+            "auto": ("AUTO",), "motivo": ("MOTIVO DO AUTO", "MOTIVO AUTO"),
+            "interd": ("INTERDICAO",), "motivo_i": ("MOTIVO DA INTERDICAO",),
+            "apre": ("APREENSAO",), "motivo_a": ("MOTIVO DA APREENSAO",)},
+            {"cnpj": 1, "cidade": 3, "uf": 4, "tipo": 5, "auto": 6,
+             "motivo": 7, "interd": 8, "motivo_i": 9, "apre": 10, "motivo_a": 11})
+        def cell(r, key):
+            i = col[key]
+            return r[i] if i is not None and i < len(r) else None
         for r in rows[hdr + 1:]:
-            if not r or not r[1]:
+            if not r or not cell(r, "cnpj"):
                 continue
-            cnpj = re.sub(r"\D", "", str(r[1]))
+            cnpj = re.sub(r"\D", "", str(cell(r, "cnpj")))
             if len(cnpj) != 14:
                 continue
-            uf, cidade, tipo = norm(r[4] or ""), norm(r[3] or ""), norm(r[5] or "")
+            uf, cidade, tipo = norm(cell(r, "uf") or ""), norm(cell(r, "cidade") or ""), norm(cell(r, "tipo") or "")
             if not (uf == "MG" or (uf == "GO" and cidade == "CALDAS NOVAS")):
                 continue
             if "POSTO" not in tipo:
@@ -328,7 +360,8 @@ def parse_fiscalizacao(sheets: list[Path], cnpjs: set[str]):
                 skipped["cnpj_fora_do_cadastro"] += 1
                 continue
             auto, motivo, interd, motivo_i, apre, motivo_a = (
-                str(r[i] or "").strip() if i < len(r) else "" for i in (6, 7, 8, 9, 10, 11))
+                str(cell(r, k) or "").strip() for k in
+                ("auto", "motivo", "interd", "motivo_i", "apre", "motivo_a"))
             status = classify(auto, motivo, interd, apre)
             if status == "limpo":
                 descricao = "fiscalizado, sem auto/interdição/apreensão"
@@ -343,7 +376,7 @@ def parse_fiscalizacao(sheets: list[Path], cnpjs: set[str]):
                 if norm(apre).startswith("SIM") and motivo_a:
                     descricao += f" [apreensão: {motivo_a}]"
                 descricao = descricao.strip() or "auto de infração (motivo não publicado)"
-            h = hash_evento(cnpj, periodo, descricao)
+            h = hash_evento(cnpj, periodo, status)
             events[h] = {"cnpj": cnpj, "periodo": periodo, "span": span,
                          "status": status, "descricao": descricao,
                          "interdicao": 1 if norm(interd).startswith("SIM") else 0,
@@ -367,25 +400,37 @@ def parse_precos(lpc: str, skip: bool, cnpjs: set[str]):
     wb.close()
     hdr = next(i for i, r in enumerate(rows)
                if r and any(c and str(c).strip() == "CNPJ" for c in r))
+    col = _colunas(rows[hdr], {
+        "cnpj": ("CNPJ",), "cidade": ("MUNICIPIO", "CIDADE"),
+        "estado": ("ESTADO", "UF"), "produto": ("PRODUTO", "COMBUSTIVEL"),
+        "preco": ("PRECO", "VALOR"), "coleta": ("DATA DA COLETA", "DATA COLETA", "COLETA")},
+        {"cnpj": 0, "cidade": 8, "estado": 9, "produto": 11, "preco": 13, "coleta": 14})
+    def cell(r, key):
+        i = col[key]
+        return r[i] if i is not None and i < len(r) else None
     precos, skipped = {}, collections.Counter()
     for r in rows[hdr + 1:]:
-        if not r or not r[0]:
+        if not r or not cell(r, "cnpj"):
             continue
-        estado, cidade = norm(r[9] or ""), norm(r[8] or "")
+        estado, cidade = norm(cell(r, "estado") or ""), norm(cell(r, "cidade") or "")
         if not (estado == "MINAS GERAIS" or
                 (estado == "GOIAS" and cidade == "CALDAS NOVAS")):
             continue
-        cnpj = re.sub(r"\D", "", str(r[0]))
+        cnpj = re.sub(r"\D", "", str(cell(r, "cnpj")))
         if cnpj not in cnpjs:
             skipped["cnpj_fora_do_cadastro"] += 1
             continue
-        fuel = FUEL_MAP.get(norm(r[11] or ""))
+        fuel = FUEL_MAP.get(norm(cell(r, "produto") or ""))
         if not fuel:
-            skipped[f"produto_{norm(r[11] or '')}"] += 1
+            skipped[f"produto_{norm(cell(r, 'produto') or '')}"] += 1
             continue
-        coleta = str(r[14])[:10]
+        coleta = str(cell(r, "coleta"))[:10]
         fonte = "anp_" + coleta.replace("-", "_")
-        precos[(cnpj, coleta, fuel, fonte)] = float(str(r[13]).replace(",", "."))
+        valor = preco_float(cell(r, "preco"))
+        if valor is None:
+            skipped["preco_invalido"] += 1
+            continue
+        precos[(cnpj, coleta, fuel, fonte)] = valor
     return precos, skipped, url
 
 
@@ -409,8 +454,12 @@ def main() -> int:
         uf = (p.get("uf") or "").upper()
         mun_raw = p.get("municipio") or ""
         municipio = ibge.get((uf, norm(mun_raw))) or title(mun_raw)
-        lat = float(p["latitude"]) if p.get("latitude") not in (None, "") else None
-        lon = float(p["longitude"]) if p.get("longitude") not in (None, "") else None
+        lat = preco_float(p.get("latitude")) if p.get("latitude") not in (None, "") else None
+        lon = preco_float(p.get("longitude")) if p.get("longitude") not in (None, "") else None
+        if lat is not None and not (-90 <= lat <= 90):
+            lat = None
+        if lon is not None and not (-180 <= lon <= 180):
+            lon = None
         if lat == 0 or lon == 0:
             lat = lon = None
         postos[cnpj] = {
@@ -462,11 +511,12 @@ def main() -> int:
     for p in sorted(postos.values(), key=lambda x: (x["uf"], x["municipio"] or "", x["nome"] or "")):
         vals = [p["cnpj"], p["nome"], p["bandeira"], p["endereco"], p["bairro"],
                 p["municipio"], p["uf"], p["lat"], p["lon"], p["anp_aut"],
-                p["bandeira_vinc"], "[]", p["status"], stamp, p["coord_fonte"]]
+                p["bandeira_vinc"], "[]", p["status"], stamp, p["coord_fonte"],
+                nome_norm(p["nome"], p["municipio"], p["bairro"], p["endereco"])]
         posto_sql.append(
             "INSERT INTO postos (cnpj, nome, bandeira, endereco, bairro, municipio, uf,"
             " lat, lon, anp_aut, bandeira_vinc, apps_json, status, updated_at,"
-              " coord_fonte) VALUES ("
+              " coord_fonte, nome_norm) VALUES ("
             + ", ".join(sql_literal(v) for v in vals)
             + ") ON CONFLICT(cnpj) DO UPDATE SET"
               " nome=COALESCE(postos.nome, excluded.nome),"
@@ -475,26 +525,30 @@ def main() -> int:
               " bairro=COALESCE(postos.bairro, excluded.bairro),"
               " municipio=COALESCE(excluded.municipio, postos.municipio),"
               " uf=COALESCE(excluded.uf, postos.uf),"
-              " lat=COALESCE(postos.lat, excluded.lat),"
-              " lon=COALESCE(postos.lon, excluded.lon),"
+              " lat=CASE WHEN excluded.lat IS NOT NULL THEN excluded.lat ELSE postos.lat END,"
+              " lon=CASE WHEN excluded.lon IS NOT NULL THEN excluded.lon ELSE postos.lon END,"
               " anp_aut=COALESCE(postos.anp_aut, excluded.anp_aut),"
               " bandeira_vinc=COALESCE(postos.bandeira_vinc, excluded.bandeira_vinc),"
               " apps_json=CASE WHEN postos.apps_json IS NOT NULL AND postos.apps_json<>'[]'"
               " THEN postos.apps_json ELSE excluded.apps_json END,"
-              " status=CASE WHEN postos.status IS NOT NULL AND postos.status<>'nao'"
-              " THEN postos.status ELSE excluded.status END,"
-              " coord_fonte=COALESCE(postos.coord_fonte, excluded.coord_fonte),"
+              " status=excluded.status,"
+              " nome_norm=excluded.nome_norm,"
+              " coord_fonte=CASE WHEN excluded.lat IS NOT NULL THEN excluded.coord_fonte"
+              " ELSE postos.coord_fonte END,"
               " updated_at=excluded.updated_at;")
     fisc_sql = []
     for e in sorted(events, key=lambda x: (x["span"] or (date.min, date.min), x["cnpj"])):
-        vals = [e["cnpj"], e["periodo"], e["status"], e["interdicao"],
-                e["descricao"], e["hash"], stamp]
+        vals = [e["cnpj"], e["periodo"],
+                e["span"][1].isoformat() if e["span"] else periodo_fim_iso(e["periodo"]),
+                e["status"], e["interdicao"], e["descricao"], e["hash"], stamp]
         fisc_sql.append(
-            "INSERT INTO fiscalizacoes (cnpj, periodo, status, interdicao_cautelar,"
-            " descricao, hash_evento, created_at) VALUES ("
+            "INSERT INTO fiscalizacoes (cnpj, periodo, periodo_fim, status,"
+            " interdicao_cautelar, descricao, hash_evento, created_at) VALUES ("
             + ", ".join(sql_literal(v) for v in vals)
             + ") ON CONFLICT(hash_evento) DO UPDATE SET"
-              " status=excluded.status, interdicao_cautelar=excluded.interdicao_cautelar;")
+              " status=excluded.status, descricao=excluded.descricao,"
+              " periodo_fim=COALESCE(excluded.periodo_fim, fiscalizacoes.periodo_fim),"
+              " interdicao_cautelar=excluded.interdicao_cautelar;")
     preco_sql = []
     for (cnpj, coleta, fuel, fonte), preco in sorted(precos.items()):
         vals = [cnpj, coleta, fuel, preco, fonte]
@@ -536,6 +590,11 @@ def main() -> int:
         mig.append("ALTER TABLE postos ADD COLUMN uf TEXT;")
     if "coord_fonte" not in cols:
         mig.append("ALTER TABLE postos ADD COLUMN coord_fonte TEXT;")
+    fcols = {r["name"] for r in d1("PRAGMA table_info(fiscalizacoes)")[0]["results"]}
+    if "periodo_fim" not in fcols:
+        mig.append("ALTER TABLE fiscalizacoes ADD COLUMN periodo_fim TEXT;")
+    if "nome_norm" not in cols:
+        mig.append("ALTER TABLE postos ADD COLUMN nome_norm TEXT;")
     mig += ["CREATE INDEX IF NOT EXISTS idx_postos_lat_lon ON postos (lat, lon);",
             "CREATE INDEX IF NOT EXISTS idx_postos_municipio_uf ON postos (municipio, uf);",
             "UPDATE postos SET municipio='Uberlândia', uf='MG'"

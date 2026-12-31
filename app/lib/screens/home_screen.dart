@@ -18,6 +18,13 @@ const _camadas = {
   'Relevo': 'https://tile.opentopomap.org/{z}/{x}/{y}.png',
   'Satélite': 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
 };
+// Crédito exigido por cada provedor de tiles, exibido no mapa.
+const _atribuicoes = {
+  'Claro': '© OpenStreetMap contributors',
+  'Escuro': 'Esri, HERE, Garmin, OpenStreetMap contributors',
+  'Relevo': '© OpenTopoMap (CC-BY-SA), © OpenStreetMap contributors',
+  'Satélite': 'Esri, Maxar, Earthstar Geographics',
+};
 
 class HomeScreen extends StatefulWidget {
   final AppState state;
@@ -28,6 +35,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateMixin {
   final _map = MapController();
   final _busca = TextEditingController();
+  final _topoKey = GlobalKey(); // mede o painel superior (mobile)
+  double _alturaTopo = 214; // chute inicial até a 1ª medição
   late final AnimationController _pulse;
   String _camada = 'Claro'; // acompanha o tema claro padrão
   LatLng? _eu;
@@ -40,8 +49,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   @override void initState() {
     super.initState();
-    _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))
-      ..repeat(reverse: true);
+    // Pulso só roda com marcador grave visível (ver build).
+    _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 900));
     _boot();
   }
   @override void dispose() {
@@ -110,12 +119,32 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   }
 
   Future<void> _localizar() async {
-    var perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) perm = await Geolocator.requestPermission();
-    if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) return;
-    final pos = await Geolocator.getCurrentPosition();
-    setState(() => _eu = LatLng(pos.latitude, pos.longitude));
-    _map.move(_eu!, 14);
+    void avisar(String msg) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(msg)));
+      }
+    }
+    try {
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        perm = await Geolocator.requestPermission();
+      }
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        avisar('Permissão de localização negada');
+        return;
+      }
+      final pos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+              timeLimit: Duration(seconds: 10)));
+      if (!mounted) return;
+      setState(() => _eu = LatLng(pos.latitude, pos.longitude));
+      _map.move(_eu!, 14);
+    } catch (_) {
+      // GPS desligado, timeout, provedor indisponível etc.
+      avisar('Não foi possível obter sua localização');
+    }
   }
 
   int get _filtrosAtivos {
@@ -132,6 +161,27 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       final noMapa = area == null ? vis : vis.where((p) =>
           p.temCoords && area.contem(p.lat!, p.lon!)).toList();
       final clusters = clusterPostos(noMapa, _zoom);
+      // Pulso só com marcador grave individual visível; sem ele o
+      // controller para e nada reconstrói a cada quadro.
+      final temGraveVisivel = clusters.any(
+          (c) => c.isSingle && c.unico.status == 'grave');
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (temGraveVisivel && !_pulse.isAnimating) {
+          _pulse.repeat(reverse: true);
+        } else if (!temGraveVisivel && _pulse.isAnimating) {
+          _pulse.stop();
+          _pulse.value = 0;
+        }
+        // Altura real do painel superior p/ os controles laterais
+        // acompanharem (nota de escopo em 2 linhas, chips etc.).
+        final box = _topoKey.currentContext?.findRenderObject()
+            as RenderBox?;
+        if (box != null && box.hasSize &&
+            (box.size.height - _alturaTopo).abs() > 0.5) {
+          setState(() => _alturaTopo = box.size.height);
+        }
+      });
       final size = MediaQuery.sizeOf(context);
       final desktop = size.width >= 900;
       final safeTop = MediaQuery.paddingOf(context).top;
@@ -163,14 +213,28 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             Positioned(left: 12, top: safeTop + 12, bottom: safeBottom + 12,
               width: 380, child: _painel(vis))
           else
-            Positioned(left: 10, right: 10, top: safeTop + 8, child: _topo(vis)),
+            Positioned(left: 10, right: 10, top: safeTop + 8,
+              child: KeyedSubtree(key: _topoKey, child: _topo(vis))),
           // Sem lista inferior na abertura: mapa livre; detalhe só ao
           // tocar num posto. A lista fica atrás do botão lateral.
           // Controles laterais: somem com o card de detalhe aberto,
-          // para nunca sobrepor o card nem o botão de fechar.
+          // para nunca sobrepor o card nem o botão de fechar. No
+          // mobile descem conforme a altura medida do painel superior.
           if (!detalheAberto)
-            Positioned(right: 12, top: safeTop + (desktop ? 16 : 222),
+            Positioned(right: 12,
+              top: safeTop + (desktop ? 16 : 8 + _alturaTopo + 8),
               child: _controles()),
+          // Atribuição da camada ativa: canto inferior esquerdo; com o
+          // card aberto vai p/ o topo direito (controles somem), p/
+          // nunca ficar atrás do card nem dos controles.
+          if (detalheAberto && desktop)
+            Positioned(right: 10, top: safeTop + 8, child: _atribuicao())
+          else if (detalheAberto)
+            Positioned(left: 10, top: safeTop + 16 + _alturaTopo,
+              child: _atribuicao())
+          else
+            Positioned(left: desktop ? 404 : 10,
+              bottom: safeBottom + 10, child: _atribuicao()),
           // Card de detalhe por cima de tudo, com altura limitada,
           // fechar no X e arrastando para baixo.
           if (detalheAberto)
@@ -188,6 +252,17 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               )),
         ]));
     });
+  }
+
+  Widget _atribuicao() {
+    final cs = Theme.of(context).colorScheme;
+    return IgnorePointer(child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: cs.surface.withValues(alpha: .75),
+        borderRadius: BorderRadius.circular(6)),
+      child: Text(_atribuicoes[_camada] ?? '',
+        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 10))));
   }
 
   Widget _controles() {
@@ -314,31 +389,46 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   Marker _marker(Posto p, List<Posto> vis) {
     final cor = statusColors[p.status] ?? Colors.grey;
     final comb = s.filtros.combustivel;
-    final preco = comb == null ? null : p.precos[comb];
+    final info = comb == null ? null : p.precos[comb];
     final menor = comb != null && vis.isNotEmpty && vis.first.cnpj == p.cnpj;
+    // Anel laranja = tem preço do levantamento ANP (Baratão não conta).
+    Widget ponto(double extra) => Container(
+      width: 16 + extra, height: 16 + extra,
+      decoration: BoxDecoration(shape: BoxShape.circle, color: cor,
+        border: Border.all(
+          color: p.temPrecoAnp ? const Color(0xFFD97706) : Colors.white,
+          width: p.temPrecoAnp ? 2.5 : 1.5),
+        boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3)]));
     return Marker(point: LatLng(p.lat!, p.lon!),
-      width: preco != null ? 76 : 30, height: preco != null ? 44 : 30,
+      width: info != null ? 84 : 30, height: info != null ? 54 : 30,
       child: GestureDetector(onTap: () => s.selecionar(p),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          if (preco != null) Container(
+          // Pill com o preço e a fonte: menor preço em verde, sem
+          // passar preço Baratão por preço ANP.
+          if (info != null) Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             decoration: BoxDecoration(
               color: menor ? const Color(0xFF059669) : Colors.white,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: menor ? Colors.white : const Color(0xFFD97706)),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: menor
+                  ? Colors.white
+                  : (info.ehAnp
+                      ? const Color(0xFFD97706)
+                      : const Color(0xFF7C3AED))),
               boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
-            child: Text(brl(preco), style: TextStyle(
-              color: menor ? Colors.white : const Color(0xFF1E293B),
-              fontSize: 11, fontWeight: FontWeight.w800))),
-          AnimatedBuilder(animation: _pulse, builder: (_, __) {
-            final extra = p.status == 'grave' ? _pulse.value * 6 : 0.0;
-            return Container(width: 16 + extra, height: 16 + extra,
-              decoration: BoxDecoration(shape: BoxShape.circle, color: cor,
-                border: Border.all(
-                  color: p.temPrecoAnp ? const Color(0xFFD97706) : Colors.white,
-                  width: p.temPrecoAnp ? 2.5 : 1.5),
-                boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3)]));
-          }),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Text(brl(info.preco), style: TextStyle(
+                color: menor ? Colors.white : const Color(0xFF1E293B),
+                fontSize: 11, fontWeight: FontWeight.w800, height: 1.1)),
+              Text(info.fonteLabel, style: TextStyle(
+                color: menor ? Colors.white70 : const Color(0xFF64748B),
+                fontSize: 8, fontWeight: FontWeight.w700, height: 1.1)),
+            ])),
+          if (p.status == 'grave')
+            AnimatedBuilder(animation: _pulse,
+              builder: (_, __) => ponto(_pulse.value * 6))
+          else
+            ponto(0),
         ])));
   }
 
@@ -368,7 +458,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         ? 'Aproxime o mapa para carregar os postos desta área'
         : '${vis.length} de ${s.todos.length} postos carregados na área'
             '${cidade != null ? ' · $cidade' : ''}'
-            '${s.origem.isNotEmpty ? ' · dados: ${s.origem}' : ''}';
+            '${s.origem.isNotEmpty ? ' · dados: ${s.origem}' : ''}'
+            '${s.buscaTruncada ? ' · resultados truncados, refine a busca' : ''}';
     return Padding(padding: const EdgeInsets.only(top: 2),
       child: Row(children: [
         if (s.carregandoArea || s.buscando) ...[
@@ -432,6 +523,13 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       onChanged: (v) => s.atualizarFiltros(s.filtros.copyWith(busca: v))));
 
   Widget _chipsMedias() {
+    // Escopo trocou e a média nova não chegou: indisponível, nunca a
+    // média da cidade anterior.
+    if (s.mediasCarregando) {
+      return const Align(alignment: Alignment.centerLeft,
+        child: Chip(label: Text('Médias carregando…'),
+          visualDensity: VisualDensity.compact));
+    }
     final m = s.medias;
     return SingleChildScrollView(scrollDirection: Axis.horizontal,
       child: Row(children: [
@@ -469,8 +567,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   Widget _lista(List<Posto> vis, {bool fecharAoTocar = false}) {
     final cs = Theme.of(context).colorScheme;
-    if (vis.isEmpty) return Center(child: Text(
-      'Nenhum posto com esses filtros', style: TextStyle(color: cs.onSurfaceVariant)));
+    if (vis.isEmpty) {
+      return Center(child: Text('Nenhum posto com esses filtros',
+          style: TextStyle(color: cs.onSurfaceVariant)));
+    }
     return ListView.builder(itemCount: vis.length, itemBuilder: (_, i) {
       final p = vis[i];
       final comb = s.filtros.combustivel;
@@ -482,9 +582,15 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             '${p.cidadeUf != null ? ' · ${p.cidadeUf}' : ''}',
           style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
         trailing: comb != null && p.precos[comb] != null
-          ? Text(brl(p.precos[comb]!), style: TextStyle(
-              color: i == 0 ? const Color(0xFF059669) : cs.onSurface,
-              fontWeight: FontWeight.w800)) : null,
+          ? Column(mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end, children: [
+              Text(brl(p.precos[comb]!.preco), style: TextStyle(
+                color: i == 0 ? const Color(0xFF059669) : cs.onSurface,
+                fontWeight: FontWeight.w800)),
+              Text(p.precos[comb]!.fonteLabel, style: TextStyle(
+                color: cs.onSurfaceVariant, fontSize: 9,
+                fontWeight: FontWeight.w700)),
+            ]) : null,
         onTap: () {
           if (fecharAoTocar) Navigator.pop(context);
           s.selecionar(p);

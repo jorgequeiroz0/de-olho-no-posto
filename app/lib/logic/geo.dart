@@ -11,6 +11,9 @@ class BBox {
   double get centroLon => (minLon + maxLon) / 2;
   bool contem(double lat, double lon) =>
       lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon;
+  bool intersecta(BBox outra) =>
+      minLon <= outra.maxLon && maxLon >= outra.minLon &&
+      minLat <= outra.maxLat && maxLat >= outra.minLat;
   BBox expandir(double fracao) {
     final dLon = spanLon * fracao, dLat = spanLat * fracao;
     return BBox(minLon - dLon, minLat - dLat, maxLon + dLon, maxLat + dLat);
