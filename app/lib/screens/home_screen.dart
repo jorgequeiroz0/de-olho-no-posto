@@ -1,9 +1,14 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../logic/clustering.dart';
+import '../logic/filters.dart';
 import '../logic/geo.dart';
 import '../logic/search.dart';
 import '../models/posto.dart';
@@ -25,6 +30,104 @@ const _atribuicoes = {
   'Relevo': '© OpenTopoMap (CC-BY-SA), © OpenStreetMap contributors',
   'Satélite': 'Esri, Maxar, Earthstar Geographics',
 };
+const _statusOrdem = ['grave', 'formal', 'limpo', 'nao'];
+
+/// Forma do status (não só cor): grave ▲, formal ◆, limpo ●✓,
+/// não fiscalizado ●?. [anelAnp] troca a borda branca pelo anel
+/// laranja de preço do levantamento ANP.
+class _FormaStatus extends StatelessWidget {
+  final String status;
+  final double size;
+  final bool anelAnp;
+  const _FormaStatus(this.status, {this.size = 30, this.anelAnp = false});
+  @override Widget build(BuildContext context) {
+    final cor = statusColors[status] ?? Colors.grey;
+    final borda = anelAnp ? const Color(0xFFD97706) : Colors.white;
+    final largura = anelAnp ? 2.5 : 2.0;
+    const sombra = [BoxShadow(color: Colors.black26, blurRadius: 3)];
+    switch (status) {
+      case 'grave':
+        return SizedBox(width: size, height: size,
+          child: Stack(alignment: Alignment.center, children: [
+            CustomPaint(size: Size(size, size),
+              painter: _TrianguloPainter(cor, borda, largura)),
+            Padding(padding: EdgeInsets.only(top: size * .22),
+              child: Icon(Icons.priority_high, color: Colors.white,
+                size: size * .5)),
+          ]));
+      case 'formal':
+        final lado = size * .78;
+        return SizedBox(width: size, height: size,
+          child: Center(child: Transform.rotate(angle: math.pi / 4,
+            child: Container(width: lado, height: lado,
+              decoration: BoxDecoration(color: cor, boxShadow: sombra,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: borda, width: largura))))));
+      case 'limpo':
+        return Container(width: size, height: size,
+          decoration: BoxDecoration(shape: BoxShape.circle, color: cor,
+            boxShadow: sombra,
+            border: Border.all(color: borda, width: largura)),
+          child: Icon(Icons.check, color: Colors.white, size: size * .62));
+      default: // nao
+        return Container(width: size, height: size,
+          decoration: BoxDecoration(shape: BoxShape.circle, color: cor,
+            boxShadow: sombra,
+            border: Border.all(color: borda, width: largura)),
+          alignment: Alignment.center,
+          child: Text('?', style: TextStyle(color: Colors.white,
+            fontWeight: FontWeight.w800, fontSize: size * .58, height: 1)));
+    }
+  }
+}
+
+class _TrianguloPainter extends CustomPainter {
+  final Color cor, borda;
+  final double largura;
+  const _TrianguloPainter(this.cor, this.borda, this.largura);
+  @override void paint(Canvas canvas, Size size) {
+    final path = ui.Path()
+      ..moveTo(size.width / 2, 1)
+      ..lineTo(size.width - 1, size.height - 1)
+      ..lineTo(1, size.height - 1)
+      ..close();
+    canvas.drawShadow(path, Colors.black38, 3, false);
+    canvas.drawPath(path, Paint()..color = cor);
+    canvas.drawPath(path, Paint()
+      ..color = borda
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = largura
+      ..strokeJoin = StrokeJoin.round);
+  }
+  @override bool shouldRepaint(_TrianguloPainter old) =>
+      cor != old.cor || borda != old.borda || largura != old.largura;
+}
+
+/// Máscara progressiva de CNPJ (XX.XXX.XXX/XXXX-XX) só quando a
+/// entrada é quase só dígitos; texto com letras passa intacto.
+class _CnpjFormatter extends TextInputFormatter {
+  static bool ehCnpj(String texto) {
+    final digitos = texto.replaceAll(RegExp(r'\D'), '').length;
+    final letras = texto.replaceAll(RegExp(r'[^A-Za-zÀ-ÿ]'), '').length;
+    return digitos >= 3 && letras == 0;
+  }
+  @override TextEditingValue formatEditUpdate(
+      TextEditingValue oldValue, TextEditingValue newValue) {
+    if (!ehCnpj(newValue.text)) return newValue;
+    var d = newValue.text.replaceAll(RegExp(r'\D'), '');
+    if (d.length > 14) d = d.substring(0, 14);
+    final b = StringBuffer();
+    for (var i = 0; i < d.length; i++) {
+      if (i == 2 || i == 5) b.write('.');
+      if (i == 8) b.write('/');
+      if (i == 12) b.write('-');
+      b.write(d[i]);
+    }
+    final texto = b.toString();
+    return TextEditingValue(text: texto,
+        selection: TextSelection.collapsed(offset: texto.length));
+  }
+}
 
 class HomeScreen extends StatefulWidget {
   final AppState state;
@@ -43,18 +146,26 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   LatLng _centroInicial = _centro;
   double _zoom = 12;
   BBox? _bounds;
-  bool _mapPronto = false, _bootConcluido = false;
-  Timer? _debounce;
+  bool _mapPronto = false, _bootConcluido = false, _buscaTemTexto = false;
+  Timer? _debounce, _debounceBusca;
   AppState get s => widget.state;
 
   @override void initState() {
     super.initState();
     // Pulso só roda com marcador grave visível (ver build).
     _pulse = AnimationController(vsync: this, duration: const Duration(milliseconds: 900));
+    _busca.addListener(() {
+      final tem = _busca.text.isNotEmpty;
+      if (tem != _buscaTemTexto && mounted) {
+        setState(() => _buscaTemTexto = tem);
+      }
+    });
     _boot();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _talvezOnboarding());
   }
   @override void dispose() {
     _debounce?.cancel();
+    _debounceBusca?.cancel();
     _pulse.dispose(); _busca.dispose(); super.dispose();
   }
 
@@ -105,9 +216,17 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     });
   }
 
+  // CNPJ vai p/ filtro/API só com dígitos (é assim que está no dado);
+  // a máscara é só exibição no campo.
+  String _normalizarBusca(String texto) => _CnpjFormatter.ehCnpj(texto)
+      ? texto.replaceAll(RegExp(r'\D'), '')
+      : texto.trim();
+
   Future<void> _buscar() async {
-    final q = _busca.text.trim();
+    _debounceBusca?.cancel();
+    final q = _normalizarBusca(_busca.text);
     if (q.isEmpty) return;
+    s.atualizarFiltros(s.filtros.copyWith(busca: q));
     final r = await s.buscarRemoto(q);
     if (!mounted) return;
     if (r.tipo == TipoBusca.cidade) _busca.clear();
@@ -153,6 +272,19 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         f.apps.length + (f.bandeira != null ? 1 : 0);
   }
 
+  // Limpar padrão preserva busca/combustível (ver Filtros.limpar);
+  // no estado vazio limpa tudo, senão o vazio pode persistir.
+  void _limparFiltros({bool tudo = false}) {
+    if (!tudo) {
+      s.atualizarFiltros(s.filtros.limpar());
+      return;
+    }
+    _debounceBusca?.cancel();
+    _busca.clear();
+    s.atualizarFiltros(
+        s.filtros.limpar().copyWith(busca: '', limpaCombustivel: true));
+  }
+
   @override Widget build(BuildContext context) {
     return ListenableBuilder(listenable: s, builder: (context, _) {
       final vis = s.visiveis;
@@ -187,6 +319,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       final safeTop = MediaQuery.paddingOf(context).top;
       final safeBottom = MediaQuery.paddingOf(context).bottom;
       final detalheAberto = s.selecionado != null;
+      final semResultados = vis.isEmpty && s.todos.isNotEmpty &&
+          !s.carregandoArea && !detalheAberto;
+      final erroSemDados = s.erro != null && s.todos.isEmpty &&
+          !s.carregandoArea && !detalheAberto;
       return Scaffold(
         body: Stack(children: [
           FlutterMap(mapController: _map,
@@ -214,27 +350,26 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               width: 380, child: _painel(vis))
           else
             Positioned(left: 10, right: 10, top: safeTop + 8,
-              child: KeyedSubtree(key: _topoKey, child: _topo(vis))),
-          // Sem lista inferior na abertura: mapa livre; detalhe só ao
-          // tocar num posto. A lista fica atrás do botão lateral.
-          // Controles laterais: somem com o card de detalhe aberto,
-          // para nunca sobrepor o card nem o botão de fechar. No
-          // mobile descem conforme a altura medida do painel superior.
+              child: KeyedSubtree(key: _topoKey,
+                child: _topo(vis, colapsado: detalheAberto))),
+          // Controles laterais enxutos: localização + camadas (zoom
+          // só no desktop, onde não há pinça). Somem com o detalhe.
           if (!detalheAberto)
             Positioned(right: 12,
               top: safeTop + (desktop ? 16 : 8 + _alturaTopo + 8),
-              child: _controles()),
-          // Atribuição da camada ativa: canto inferior esquerdo; com o
-          // card aberto vai p/ o topo direito (controles somem), p/
-          // nunca ficar atrás do card nem dos controles.
+              child: _controles(desktop)),
+          // Atribuição discreta no canto inferior esquerdo; some com
+          // o detalhe no mobile (no desktop vai p/ o topo direito).
           if (detalheAberto && desktop)
             Positioned(right: 10, top: safeTop + 8, child: _atribuicao())
-          else if (detalheAberto)
-            Positioned(left: 10, top: safeTop + 16 + _alturaTopo,
-              child: _atribuicao())
-          else
+          else if (!detalheAberto)
             Positioned(left: desktop ? 404 : 10,
               bottom: safeBottom + 10, child: _atribuicao()),
+          // Vazio/erro: cartão acima da atribuição, sem detalhe aberto.
+          if (semResultados || erroSemDados)
+            Positioned(left: desktop ? 404 : 10, right: 10,
+              bottom: safeBottom + 36,
+              child: erroSemDados ? _cartaoErro() : _cartaoVazio()),
           // Card de detalhe por cima de tudo, com altura limitada,
           // fechar no X e arrastando para baixo.
           if (detalheAberto)
@@ -265,32 +400,66 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         style: TextStyle(color: cs.onSurfaceVariant, fontSize: 10))));
   }
 
-  Widget _controles() {
+  Widget _cartaoVazio() {
     final cs = Theme.of(context).colorScheme;
-    Widget btn(IconData i, VoidCallback f, String tip, {int badge = 0}) =>
+    return Glass(padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      child: Row(children: [
+        Icon(Icons.search_off, color: cs.onSurfaceVariant),
+        const SizedBox(width: 10),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min, children: [
+            Text('Nenhum posto encontrado', style: TextStyle(
+              color: cs.onSurface, fontWeight: FontWeight.w700)),
+            Text('Ajuste a busca ou limpe os filtros.', style: TextStyle(
+              color: cs.onSurfaceVariant, fontSize: 12)),
+          ])),
+        TextButton(onPressed: () => _limparFiltros(tudo: true),
+          child: const Text('Limpar filtros')),
+      ]));
+  }
+
+  Widget _cartaoErro() {
+    final cs = Theme.of(context).colorScheme;
+    return Glass(padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+      child: Row(children: [
+        Icon(Icons.cloud_off, color: cs.error),
+        const SizedBox(width: 10),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min, children: [
+            Text('Não foi possível atualizar', style: TextStyle(
+              color: cs.onSurface, fontWeight: FontWeight.w700)),
+            Text('Verifique a conexão e tente de novo.', style: TextStyle(
+              color: cs.onSurfaceVariant, fontSize: 12)),
+          ])),
+        TextButton(onPressed: () => s.garantirArea(s.ultimoBBox ??
+            (_mapPronto
+                ? _bboxDaCamera().expandir(0.1)
+                : BBox(_centroInicial.longitude - 0.09,
+                    _centroInicial.latitude - 0.07,
+                    _centroInicial.longitude + 0.09,
+                    _centroInicial.latitude + 0.07))),
+          child: const Text('Tentar novamente')),
+      ]));
+  }
+
+  Widget _controles(bool desktop) {
+    final cs = Theme.of(context).colorScheme;
+    Widget btn(IconData i, VoidCallback f, String tip) =>
       Padding(padding: const EdgeInsets.only(bottom: 8),
-        child: Tooltip(message: tip, child: Badge(
-          isLabelVisible: badge > 0, label: Text('$badge'),
-          child: Material(
-            color: cs.surface.withValues(alpha: .92),
-            elevation: 3, shape: const CircleBorder(),
-            child: InkWell(customBorder: const CircleBorder(), onTap: f,
-              child: SizedBox(width: 48, height: 48,
-                child: Icon(i, color: cs.onSurface, size: 22))),
-          ))));
+        child: Tooltip(message: tip, child: Material(
+          color: cs.surface.withValues(alpha: .92),
+          elevation: 3, shape: const CircleBorder(),
+          child: InkWell(customBorder: const CircleBorder(), onTap: f,
+            child: SizedBox(width: 48, height: 48,
+              child: Icon(i, color: cs.onSurface, size: 22))),
+        )));
     return Column(children: [
-      btn(Icons.tune, _abrirFiltros, 'Filtros', badge: _filtrosAtivos),
-      btn(Icons.list, _abrirLista, 'Lista de postos'),
-      btn(Icons.add, () => _map.move(_map.camera.center, _map.camera.zoom + 1), 'Aproximar'),
-      btn(Icons.remove, () => _map.move(_map.camera.center, _map.camera.zoom - 1), 'Afastar'),
-      btn(Icons.center_focus_strong, () => _map.move(_centro, 12), 'Centralizar em Uberlândia'),
+      if (desktop) ...[
+        btn(Icons.add, () => _map.move(_map.camera.center, _map.camera.zoom + 1), 'Aproximar'),
+        btn(Icons.remove, () => _map.move(_map.camera.center, _map.camera.zoom - 1), 'Afastar'),
+      ],
       btn(Icons.my_location, _localizar, 'Minha localização'),
-      btn(Icons.layers, _trocarCamada, 'Camada do mapa: $_camada'),
-      btn(s.temaEscuro ? Icons.light_mode : Icons.dark_mode, () {
-        s.alternarTema();
-        setState(() => _camada = s.temaEscuro ? 'Escuro' : 'Claro');
-      }, s.temaEscuro ? 'Tema claro' : 'Tema escuro'),
-      btn(Icons.info_outline, _sobre, 'Sobre os dados'),
+      btn(Icons.layers, _trocarCamada, 'Camadas: $_camada'),
     ]);
   }
 
@@ -299,17 +468,123 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     setState(() => _camada = keys[(keys.indexOf(_camada) + 1) % keys.length]);
   }
 
+  // ---------- Menu ⋮, sobre, onboarding ----------
+  Widget _menu() {
+    final cs = Theme.of(context).colorScheme;
+    PopupMenuItem<String> item(String valor, IconData icone, String rotulo) =>
+      PopupMenuItem(value: valor, child: Row(children: [
+        Icon(icone, size: 20, color: cs.onSurfaceVariant),
+        const SizedBox(width: 12), Text(rotulo),
+      ]));
+    return PopupMenuButton<String>(
+      tooltip: 'Mais opções',
+      icon: Icon(Icons.more_vert, color: cs.onSurface),
+      onSelected: (v) {
+        switch (v) {
+          case 'tema':
+            s.alternarTema();
+            setState(() => _camada = s.temaEscuro ? 'Escuro' : 'Claro');
+          case 'sobre':
+            _sobre();
+          case 'como':
+            _mostrarOnboarding();
+        }
+      },
+      itemBuilder: (_) => [
+        item('tema', s.temaEscuro ? Icons.light_mode : Icons.dark_mode,
+            s.temaEscuro ? 'Tema claro' : 'Tema escuro'),
+        item('sobre', Icons.info_outline, 'Sobre os dados'),
+        item('como', Icons.help_outline, 'Como funciona'),
+      ]);
+  }
+
+  Widget _legendaStatus() {
+    final cs = Theme.of(context).colorScheme;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      for (final st in _statusOrdem)
+        Padding(padding: const EdgeInsets.only(bottom: 6),
+          child: Row(children: [
+            _FormaStatus(st, size: 22),
+            const SizedBox(width: 10),
+            Text(statusLabels[st] ?? st,
+              style: TextStyle(color: cs.onSurface)),
+          ])),
+    ]);
+  }
+
+  String get _origemAmigavel => switch (s.origem) {
+        'api' => 'atualizados agora',
+        'cache' => 'salvos offline (cache de 48h)',
+        _ when s.origem.startsWith('seed') => 'dados iniciais offline',
+        _ when s.origem.startsWith('cache') => 'salvos offline (sem rede)',
+        _ => 'ainda carregando',
+      };
+
   void _sobre() => showDialog(context: context, builder: (_) => AlertDialog(
     title: const Text('Sobre os dados'),
-    content: Text(
-      'Cadastro e fiscalização: ANP, cruzamento por CNPJ das planilhas semanais de 2026. '
-      'Preços: Levantamento de Preços da ANP (amostra, data de coleta no card) e Baratão. '
-      'Auto de infração e interdição são medidas em processo administrativo, com direito a defesa — não são condenação definitiva. '
-      'Posto sem fiscalização não é posto aprovado. Cobertura: Minas Gerais e Caldas Novas/GO, '
-      'carregada por área conforme o mapa (cache offline de 48h por região). '
-      'Origem atual dos dados: ${s.origem}.'),
+    content: SingleChildScrollView(child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Cadastro e fiscalização: ANP, cruzamento por CNPJ das planilhas semanais de 2026. '
+          'Preços: Levantamento de Preços da ANP (amostra, data de coleta no card) e Baratão. '
+          'Auto de infração e interdição são medidas em processo administrativo, com direito a defesa — não são condenação definitiva. '
+          'Posto sem fiscalização não é posto aprovado. Cobertura: Minas Gerais e Caldas Novas/GO, '
+          'carregada por área conforme o mapa (cache offline de 48h por região).'),
+        const SizedBox(height: 12),
+        _legendaStatus(),
+        const SizedBox(height: 6),
+        Text('Dados atuais: $_origemAmigavel.'),
+      ])),
     actions: [TextButton(onPressed: () => Navigator.pop(context),
       child: const Text('Fechar'))]));
+
+  Future<void> _talvezOnboarding() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('onboarding_visto') ?? false) return;
+    } catch (_) {
+      return; // sem prefs (ex.: teste): não bloqueia a abertura
+    }
+    if (mounted) await _mostrarOnboarding();
+  }
+
+  Future<void> _mostrarOnboarding() async {
+    var naoMostrar = true;
+    await showDialog<void>(context: context, builder: (ctx) =>
+      StatefulBuilder(builder: (ctx, setLocal) => AlertDialog(
+        title: const Text('Como funciona'),
+        content: SingleChildScrollView(child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min, children: [
+            const Text(
+              'O De Olho no Posto mostra a fiscalização da ANP e os preços '
+              'dos postos de MG e Caldas Novas/GO no mapa. Toque num '
+              'marcador para ver detalhes, preços e a data da coleta. '
+              'Auto de infração não é condenação definitiva, e posto sem '
+              'fiscalização não é posto aprovado.'),
+            const SizedBox(height: 12),
+            _legendaStatus(),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              title: const Text('Não mostrar novamente'),
+              value: naoMostrar,
+              onChanged: (v) => setLocal(() => naoMostrar = v ?? true)),
+          ])),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx),
+            child: const Text('Pular')),
+          FilledButton(onPressed: () => Navigator.pop(ctx),
+            child: const Text('Entendi')),
+        ])));
+    if (naoMostrar) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('onboarding_visto', true);
+      } catch (_) {/* best-effort */}
+    }
+  }
 
   // ---------- Filtros em painel próprio ----------
   void _abrirFiltros() {
@@ -317,7 +592,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       context: context, isScrollControlled: true, showDragHandle: true,
       builder: (ctx) => ListenableBuilder(listenable: s, builder: (ctx, _) {
         final f = s.filtros;
-        int conta(String st) => s.todos.where((p) => p.status == st).length;
+        final contagens = contagensStatus(s.todos);
         final cs = Theme.of(ctx).colorScheme;
         Widget secao(String titulo, List<Widget> chips) => Padding(
           padding: const EdgeInsets.only(bottom: 16),
@@ -335,25 +610,19 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               Row(children: [
                 Expanded(child: Text('Filtros', style: TextStyle(
                   fontSize: 20, fontWeight: FontWeight.w800, color: cs.onSurface))),
-                TextButton(onPressed: () => s.atualizarFiltros(
-                  f.copyWith(status: const {'grave','formal','limpo','nao'},
-                    soPreco: false, apps: const {}, limpaBandeira: true)),
+                TextButton(onPressed: () => _limparFiltros(),
                   child: const Text('Limpar')),
                 IconButton(onPressed: () => Navigator.pop(ctx),
                   tooltip: 'Fechar', icon: const Icon(Icons.close)),
               ]),
               const SizedBox(height: 8),
               secao('Fiscalização ANP', [
-                for (final st in ['grave', 'formal', 'limpo', 'nao'])
+                for (final st in _statusOrdem)
                   FilterChip(
-                    avatar: CircleAvatar(backgroundColor: statusColors[st], radius: 6),
-                    label: Text('${statusLabels[st]} ${conta(st)}'),
+                    avatar: _FormaStatus(st, size: 18),
+                    label: Text('${statusLabels[st]} (${contagens[st] ?? 0})'),
                     selected: f.status.contains(st),
-                    onSelected: (on) {
-                      final set = {...f.status};
-                      if (on) { set.add(st); } else { set.remove(st); }
-                      s.atualizarFiltros(f.copyWith(status: set));
-                    }),
+                    onSelected: (on) => _alternarStatus(st, on)),
               ]),
               secao('Preço e aplicativos', [
                 FilterChip(label: const Text('Só c/ preço ANP'),
@@ -386,80 +655,127 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       }));
   }
 
+  void _alternarStatus(String st, bool on) {
+    final set = {...s.filtros.status};
+    if (on) { set.add(st); } else { set.remove(st); }
+    s.atualizarFiltros(s.filtros.copyWith(status: set));
+  }
+
   Marker _marker(Posto p, List<Posto> vis) {
-    final cor = statusColors[p.status] ?? Colors.grey;
     final comb = s.filtros.combustivel;
     final info = comb == null ? null : p.precos[comb];
     final menor = comb != null && vis.isNotEmpty && vis.first.cnpj == p.cnpj;
-    // Anel laranja = tem preço do levantamento ANP (Baratão não conta).
-    Widget ponto(double extra) => Container(
-      width: 16 + extra, height: 16 + extra,
-      decoration: BoxDecoration(shape: BoxShape.circle, color: cor,
-        border: Border.all(
-          color: p.temPrecoAnp ? const Color(0xFFD97706) : Colors.white,
-          width: p.temPrecoAnp ? 2.5 : 1.5),
-        boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3)]));
+    // Forma do status em caixa de toque de 48dp; grave pulsa.
+    Widget forma = _FormaStatus(p.status, size: 30, anelAnp: p.temPrecoAnp);
+    if (p.status == 'grave') {
+      forma = AnimatedBuilder(animation: _pulse,
+        builder: (_, child) => Transform.scale(
+            scale: 1 + _pulse.value * .22, child: child),
+        child: forma);
+    }
     return Marker(point: LatLng(p.lat!, p.lon!),
-      width: info != null ? 84 : 30, height: info != null ? 54 : 30,
-      child: GestureDetector(onTap: () => s.selecionar(p),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          // Pill com o preço e a fonte: menor preço em verde, sem
-          // passar preço Baratão por preço ANP.
-          if (info != null) Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-            decoration: BoxDecoration(
-              color: menor ? const Color(0xFF059669) : Colors.white,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: menor
-                  ? Colors.white
-                  : (info.ehAnp
-                      ? const Color(0xFFD97706)
-                      : const Color(0xFF7C3AED))),
-              boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Text(brl(info.preco), style: TextStyle(
-                color: menor ? Colors.white : const Color(0xFF1E293B),
-                fontSize: 11, fontWeight: FontWeight.w800, height: 1.1)),
-              Text(info.fonteLabel, style: TextStyle(
-                color: menor ? Colors.white70 : const Color(0xFF64748B),
-                fontSize: 8, fontWeight: FontWeight.w700, height: 1.1)),
-            ])),
-          if (p.status == 'grave')
-            AnimatedBuilder(animation: _pulse,
-              builder: (_, __) => ponto(_pulse.value * 6))
-          else
-            ponto(0),
-        ])));
+      width: info != null ? 84 : 48, height: info != null ? 86 : 48,
+      child: Semantics(button: true,
+        label: '${p.nome}, ${statusLabels[p.status] ?? p.status}',
+        onTap: () => s.selecionar(p),
+        child: ExcludeSemantics(child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => s.selecionar(p),
+          child: Column(mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center, children: [
+              // Pill com o preço e a fonte: menor preço em verde, sem
+              // passar preço Baratão por preço ANP.
+              if (info != null) Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: menor ? const Color(0xFF059669) : Colors.white,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: menor
+                      ? Colors.white
+                      : (info.ehAnp
+                          ? const Color(0xFFD97706)
+                          : const Color(0xFF7C3AED))),
+                  boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(brl(info.preco), style: TextStyle(
+                    color: menor ? Colors.white : const Color(0xFF1E293B),
+                    fontSize: 11, fontWeight: FontWeight.w800, height: 1.1)),
+                  Text(info.fonteLabel, style: TextStyle(
+                    color: menor ? Colors.white70 : const Color(0xFF64748B),
+                    fontSize: 8, fontWeight: FontWeight.w700, height: 1.1)),
+                ])),
+              SizedBox(width: 48, height: 48, child: Center(child: forma)),
+            ])))));
   }
 
   Marker _clusterMarker(PostoCluster c) {
     final cs = Theme.of(context).colorScheme;
-    final d = c.count >= 100 ? 52.0 : (c.count >= 10 ? 46.0 : 40.0);
-    return Marker(point: LatLng(c.lat, c.lon), width: d, height: d,
-      child: GestureDetector(
-        onTap: () => _map.move(LatLng(c.lat, c.lon),
-            (_map.camera.zoom + 2).clamp(3, 17).toDouble()),
-        child: Container(
-          decoration: BoxDecoration(shape: BoxShape.circle,
-            color: cs.primary.withValues(alpha: .88),
-            border: Border.all(color: Colors.white, width: 2),
-            boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
-          alignment: Alignment.center,
-          child: Text('${c.count}', style: TextStyle(
-            color: cs.onPrimary, fontWeight: FontWeight.w800,
-            fontSize: c.count >= 100 ? 13 : 14)))));
+    final d = c.count >= 100 ? 56.0 : (c.count >= 10 ? 52.0 : 48.0);
+    final graves = c.postos.where((p) => p.status == 'grave').length;
+    final formais = c.postos.where((p) => p.status == 'formal').length;
+    // Anel denuncia a severidade escondida no agrupamento.
+    final anel = c.temGrave
+        ? statusColors['grave']!
+        : (c.temFormal ? statusColors['formal']! : Colors.white);
+    void aproximar() => _map.move(LatLng(c.lat, c.lon),
+        (_map.camera.zoom + 2).clamp(3, 17).toDouble());
+    return Marker(point: LatLng(c.lat, c.lon), width: d + 14, height: d + 10,
+      child: Semantics(button: true,
+        label: '${c.count} postos agrupados'
+            '${graves > 0 ? ', $graves grave(s)' : ''}'
+            '${formais > 0 ? ', $formais com auto formal' : ''}. '
+            'Toque para aproximar',
+        onTap: aproximar,
+        child: ExcludeSemantics(child: GestureDetector(
+          behavior: HitTestBehavior.opaque, onTap: aproximar,
+          child: Stack(clipBehavior: Clip.none, alignment: Alignment.center,
+            children: [
+              Container(width: d, height: d,
+                decoration: BoxDecoration(shape: BoxShape.circle,
+                  color: cs.primary.withValues(alpha: .88),
+                  border: Border.all(color: anel,
+                    width: c.temGrave || c.temFormal ? 3.5 : 2),
+                  boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)]),
+                alignment: Alignment.center,
+                child: Text('${c.count}', style: TextStyle(
+                  color: cs.onPrimary, fontWeight: FontWeight.w800,
+                  fontSize: c.count >= 100 ? 13 : 14))),
+              if (c.temGrave) Positioned(top: -2, right: 0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: statusColors['grave'],
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.white, width: 1.5)),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.warning_amber, color: Colors.white, size: 11),
+                    const SizedBox(width: 2),
+                    Text('$graves', style: const TextStyle(
+                      color: Colors.white, fontSize: 10,
+                      fontWeight: FontWeight.w800, height: 1)),
+                  ]))),
+            ])))));
   }
 
-  // Nota de escopo: filtros/lista/médias valem p/ o já carregado na área.
+  // Nota de escopo: filtros/lista/médias valem p/ o já carregado.
   Widget _notaEscopo(List<Posto> vis) {
     final cs = Theme.of(context).colorScheme;
     final cidade = s.cidadeAtual;
-    final texto = s.precisaAproximar
-        ? 'Aproxime o mapa para carregar os postos desta área'
-        : '${vis.length} de ${s.todos.length} postos carregados na área'
-            '${cidade != null ? ' · $cidade' : ''}'
-            '${s.origem.isNotEmpty ? ' · dados: ${s.origem}' : ''}'
-            '${s.buscaTruncada ? ' · resultados truncados, refine a busca' : ''}';
+    final String texto;
+    if (s.precisaAproximar) {
+      texto = 'Aproxime o mapa para carregar os postos desta área';
+    } else {
+      final onde = cidade != null ? 'em $cidade' : 'na área';
+      final quantos = vis.length == s.todos.length
+          ? '${s.todos.length} postos $onde'
+          : '${vis.length} de ${s.todos.length} postos $onde';
+      final frescor = s.origem == 'api'
+          ? 'atualizado agora'
+          : (s.origem.isNotEmpty ? 'salvo offline' : null);
+      texto = quantos +
+          (frescor != null ? ' · $frescor' : '') +
+          (s.buscaTruncada ? ' · resultados truncados, refine a busca' : '');
+    }
     return Padding(padding: const EdgeInsets.only(top: 2),
       child: Row(children: [
         if (s.carregandoArea || s.buscando) ...[
@@ -472,57 +788,165 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       ]));
   }
 
-  Widget _topo(List<Posto> vis) {
+  Widget _badgeOffline() {
     final cs = Theme.of(context).colorScheme;
-    return Glass(padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+    final em = s.cacheEm;
+    String dois(int v) => v.toString().padLeft(2, '0');
+    final data = em == null ? ''
+        : ' · ${dois(em.day)}/${dois(em.month)} ${dois(em.hour)}:${dois(em.minute)}';
+    return Padding(padding: const EdgeInsets.only(top: 6),
+      child: Align(alignment: Alignment.centerLeft,
+        child: Chip(
+          avatar: Icon(Icons.wifi_off, size: 16, color: cs.onErrorContainer),
+          label: Text('Offline — dados em cache$data'),
+          backgroundColor: cs.errorContainer,
+          labelStyle: TextStyle(color: cs.onErrorContainer, fontSize: 12),
+          visualDensity: VisualDensity.compact,
+          side: BorderSide.none)));
+  }
+
+  Widget _linhaTitulo(String titulo, double tamanho) {
+    final cs = Theme.of(context).colorScheme;
+    return Row(children: [
+      Expanded(child: Text(titulo, style: TextStyle(color: cs.onSurface,
+        fontWeight: FontWeight.w800, fontSize: tamanho))),
+      _menu(),
+    ]);
+  }
+
+  // Busca + ações + chips (some no mobile com o detalhe aberto).
+  Widget _corpoTopo({required bool comLista}) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (s.offline) _badgeOffline(),
+      _buscaField(),
+      _linhaAcoes(comLista: comLista),
+      _chipsStatus(),
+      _chipsMedias(),
+    ]);
+
+  Widget _topo(List<Posto> vis, {required bool colapsado}) {
+    return Glass(padding: const EdgeInsets.fromLTRB(14, 10, 8, 12),
       child: Column(mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(child: Text('De Olho no Posto',
-              style: TextStyle(color: cs.onSurface,
-                fontWeight: FontWeight.w800, fontSize: 16))),
-          ]),
+          _linhaTitulo('De Olho no Posto', 16),
           _notaEscopo(vis),
-          _buscaField(), _chipsMedias(),
+          AnimatedSize(duration: const Duration(milliseconds: 250),
+            alignment: Alignment.topCenter,
+            child: colapsado
+                ? const SizedBox.shrink()
+                : Padding(padding: const EdgeInsets.only(right: 6),
+                    child: _corpoTopo(comLista: true))),
         ]));
   }
 
   Widget _painel(List<Posto> vis) {
-    final cs = Theme.of(context).colorScheme;
-    return Glass(padding: const EdgeInsets.all(14),
+    return Glass(padding: const EdgeInsets.fromLTRB(14, 10, 8, 14),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('De Olho no Posto — ${s.cidadeAtual ?? 'MG + Caldas Novas/GO'}'
-            ' · Fiscalização & Preços ANP 2026',
-          style: TextStyle(color: cs.onSurface,
-            fontWeight: FontWeight.w800, fontSize: 18)),
+        _linhaTitulo(
+          'De Olho no Posto — ${s.cidadeAtual ?? 'MG + Caldas Novas/GO'}'
+          ' · Fiscalização & Preços ANP 2026', 18),
         _notaEscopo(vis),
-        _buscaField(), _chipsMedias(),
+        Padding(padding: const EdgeInsets.only(right: 6),
+          child: _corpoTopo(comLista: false)),
         const Divider(),
-        Expanded(child: _lista(vis)),
+        Expanded(child: Padding(padding: const EdgeInsets.only(right: 6),
+          child: _lista(vis))),
       ]));
+  }
+
+  Widget _linhaAcoes({required bool comLista}) {
+    return Padding(padding: const EdgeInsets.only(bottom: 8),
+      child: Row(children: [
+        Expanded(child: Badge(
+          isLabelVisible: _filtrosAtivos > 0,
+          label: Text('$_filtrosAtivos'),
+          child: OutlinedButton.icon(onPressed: _abrirFiltros,
+            icon: const Icon(Icons.tune, size: 18),
+            label: const Text('Filtros')))),
+        if (comLista) ...[
+          const SizedBox(width: 8),
+          Expanded(child: OutlinedButton.icon(onPressed: _abrirLista,
+            icon: const Icon(Icons.list, size: 18),
+            label: const Text('Lista'))),
+        ],
+      ]));
+  }
+
+  // Legenda-filtro: forma + nome curto + contagem; toque alterna.
+  Widget _chipsStatus() {
+    final contagens = contagensStatus(s.todos);
+    return Padding(padding: const EdgeInsets.only(bottom: 8),
+      child: SingleChildScrollView(scrollDirection: Axis.horizontal,
+        child: Row(children: [
+          for (final st in _statusOrdem)
+            Padding(padding: const EdgeInsets.only(right: 6),
+              child: FilterChip(
+                avatar: _FormaStatus(st, size: 18),
+                label: Text('${statusLabelsCurtos[st] ?? st} (${contagens[st] ?? 0})'),
+                selected: s.filtros.status.contains(st),
+                visualDensity: VisualDensity.compact,
+                onSelected: (on) => _alternarStatus(st, on))),
+          if (s.filtros.temFiltroAtivo)
+            ActionChip(
+              avatar: const Icon(Icons.filter_alt_off, size: 16),
+              label: const Text('Limpar filtros'),
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _limparFiltros()),
+        ])));
   }
 
   Widget _buscaField() => Padding(
     padding: const EdgeInsets.symmetric(vertical: 8),
     child: TextField(controller: _busca,
       textInputAction: TextInputAction.search,
+      inputFormatters: [_CnpjFormatter()],
       onSubmitted: (_) => _buscar(),
       decoration: InputDecoration(
-        hintText: 'Posto, bairro ou cidade (ex.: Caldas Novas)…',
+        hintText: 'Buscar posto, bairro ou cidade',
         prefixIcon: const Icon(Icons.search),
-        suffixIcon: IconButton(
-          tooltip: 'Buscar na API (cidade ou posto)',
-          icon: const Icon(Icons.travel_explore),
-          onPressed: _buscar),
+        suffixIcon: _buscaTemTexto
+            ? IconButton(tooltip: 'Limpar busca',
+                icon: const Icon(Icons.close),
+                onPressed: () {
+                  _debounceBusca?.cancel();
+                  _busca.clear();
+                  s.atualizarFiltros(s.filtros.copyWith(busca: ''));
+                })
+            : null,
         filled: true,
         fillColor: Theme.of(context).colorScheme.surfaceContainerHighest
             .withValues(alpha: .55),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
         contentPadding: const EdgeInsets.symmetric(vertical: 12)),
-      onChanged: (v) => s.atualizarFiltros(s.filtros.copyWith(busca: v))));
+      // Filtro local com debounce; enviar dispara a busca remota.
+      onChanged: (v) {
+        _debounceBusca?.cancel();
+        _debounceBusca = Timer(const Duration(milliseconds: 350), () {
+          if (mounted) {
+            s.atualizarFiltros(
+                s.filtros.copyWith(busca: _normalizarBusca(v)));
+          }
+        });
+      }));
 
   Widget _chipsMedias() {
+    // Primeira carga: esqueleto no lugar das médias.
+    if (s.carregandoArea && s.todos.isEmpty) {
+      final cs = Theme.of(context).colorScheme;
+      return Semantics(label: 'Carregando postos',
+        child: ExcludeSemantics(child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: [
+            for (var i = 0; i < 3; i++)
+              Padding(padding: const EdgeInsets.only(right: 6),
+                child: Container(width: 110, height: 32,
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(16)))),
+          ]))));
+    }
     // Escopo trocou e a média nova não chegou: indisponível, nunca a
     // média da cidade anterior.
     if (s.mediasCarregando) {
@@ -536,7 +960,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         for (final k in ['gasolina', 'etanol', 'diesel_s10', 'aditivada'])
           if (m[k] != null) Padding(padding: const EdgeInsets.only(right: 6),
             child: FilterChip(
-              label: Text('${fuelLabels[k]} ${brl(m[k]!)} média'),
+              label: Text('${fuelLabels[k]} · ${brl(m[k]!)}'),
               selected: s.filtros.combustivel == k,
               onSelected: (on) => s.atualizarFiltros(on
                 ? s.filtros.copyWith(combustivel: k)
@@ -575,7 +999,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       final p = vis[i];
       final comb = s.filtros.combustivel;
       return ListTile(dense: true,
-        leading: CircleAvatar(radius: 8, backgroundColor: statusColors[p.status]),
+        leading: _FormaStatus(p.status, size: 22),
         title: Text(p.nome, style: TextStyle(color: cs.onSurface, fontSize: 13),
           maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text('${p.bandeira} · ${p.bairro}'

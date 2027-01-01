@@ -11,6 +11,14 @@ class PostoCluster {
   int get count => postos.length;
   bool get isSingle => postos.length == 1;
   Posto get unico => postos.first;
+  int contagemStatus(String status) =>
+      postos.where((p) => p.status == status).length;
+  bool get temGrave => postos.any((p) => p.status == 'grave');
+  bool get temFormal => postos.any((p) => p.status == 'formal');
+  /// Pior status do grupo p/ colorir/sinalizar a bolha: grave vence
+  /// formal; sem nenhum dos dois, null (sem alerta).
+  String? get severidade =>
+      temGrave ? 'grave' : (temFormal ? 'formal' : null);
 }
 
 /// Graus por célula de cluster no zoom dado: o mundo tem 256·2^z px e

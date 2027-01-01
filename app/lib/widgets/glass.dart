@@ -43,8 +43,14 @@ class Glass extends StatelessWidget {
 
 const statusColors = {'grave': Color(0xFFE5483F), 'formal': Color(0xFFF08A1D),
   'limpo': Color(0xFF1FA463), 'nao': Color(0xFF8A97A8)};
-const statusLabels = {'grave': 'Grave / interdição', 'formal': 'Auto formal',
-  'limpo': 'Fiscalizado limpo', 'nao': 'Não fiscalizado'};
+/// Rótulos padronizados de status (auditoria UI/UX): mesmo texto no
+/// card, nos filtros e na lista — nada de "Auto formal" num lugar e
+/// "Formal" no outro.
+const statusLabels = {'grave': 'Grave / interdição', 'formal': 'Formal',
+  'limpo': 'Fiscalizado limpo', 'nao': 'Sem fiscalização'};
+/// Versão curta p/ espaços apertados (bolha de cluster, chips da lista).
+const statusLabelsCurtos = {'grave': 'Grave', 'formal': 'Formal',
+  'limpo': 'Limpo', 'nao': 'Sem fisc.'};
 const fuelLabels = {'gasolina': 'Gasolina', 'etanol': 'Etanol',
   'diesel_s10': 'Diesel S10', 'aditivada': 'Aditivada', 'diesel_s500': 'Diesel S500'};
 String brl(double v) => 'R\$ ${v.toStringAsFixed(2).replaceAll('.', ',')}';

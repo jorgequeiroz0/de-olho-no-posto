@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../data/area_cache.dart';
 import '../data/repository.dart';
 import '../logic/filters.dart';
@@ -14,7 +16,9 @@ enum LoadState { loading, ready, empty, error }
 /// e lista atuam sobre esse conjunto — a UI mostra a nota de escopo.
 class AppState extends ChangeNotifier {
   final PostosRepository _repo;
-  AppState([PostosRepository? repo]) : _repo = repo ?? PostosRepository();
+  AppState([PostosRepository? repo]) : _repo = repo ?? PostosRepository() {
+    unawaited(_carregarFiltrosSalvos());
+  }
 
   /// Teto de células por viewport: acima disso (zoom muito aberto) não
   /// baixa nada e pede p/ aproximar — 64 células de 0,25° = 2°×2°.
@@ -26,6 +30,10 @@ class AppState extends ChangeNotifier {
   Posto? selecionado;
   bool temaEscuro = false; // tema claro é o padrão
   String origem = ''; // api | cache | seed | cache (offline) ...
+  // true só quando a rede falhou e a tela está com cache/seed; cache
+  // fresco sem tentativa de rede NÃO é offline (origem 'cache').
+  bool offline = false;
+  DateTime? cacheEm; // ts do cache em uso (badge offline / microcopy)
   String? erro;
   bool carregandoArea = false;
   bool buscando = false;
@@ -38,6 +46,8 @@ class AppState extends ChangeNotifier {
   String? _mediasEmVoo; // escopo com fetch de médias em andamento
   bool _mediasPronta = false; // fetch do escopo atual já concluiu
   BBox? _ultimoBBox;
+  BBox? get ultimoBBox => _ultimoBBox; // p/ retry da UI
+  bool _filtrosTocados = false; // usuário já mexeu: não sobrescrever
   int _geracao = 0; // descarta resposta de área que já não é a atual
   // Busca por cidade já baixou o município inteiro; o movimento do mapa
   // p/ lá dispararia um fetch por bbox da mesma área. Suprime só a
@@ -71,6 +81,29 @@ class AppState extends ChangeNotifier {
         ..sort());
   String? get cidadeAtual =>
       municipioAtual == null ? null : '$municipioAtual/${ufAtual ?? ''}';
+
+  /// Filtros persistidos (sem a busca: texto de busca é da sessão).
+  /// Best-effort: sem shared_preferences (teste/web sem plugin) segue
+  /// com o padrão; se o usuário já mexeu nos filtros, não sobrescreve.
+  Future<void> _carregarFiltrosSalvos() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('filtros_v1');
+      if (raw == null || _filtrosTocados) return;
+      final salvos = Filtros.fromJson(
+          Map<String, dynamic>.from(jsonDecode(raw) as Map));
+      filtros = salvos.copyWith(busca: '');
+      notifyListeners();
+    } catch (_) {/* filtro salvo ilegível = padrão */}
+  }
+
+  Future<void> _salvarFiltros() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          'filtros_v1', jsonEncode(filtros.copyWith(busca: '').toJson()));
+    } catch (_) {/* persistir filtro é best-effort */}
+  }
 
   void _mesclar(Iterable<Posto> postos) {
     for (final p in postos) {
@@ -178,6 +211,8 @@ class AppState extends ChangeNotifier {
       _suprimirBBoxAte = null;
       _geracao++;
       carregandoArea = false;
+      offline = false;
+      erro = null;
       loadState = LoadState.ready;
       _sincronizarEscopoMedias();
       notifyListeners();
@@ -188,6 +223,7 @@ class AppState extends ChangeNotifier {
     final agora = DateTime.now();
     final faltam = <GridCell>[];
     var veioDoCache = false;
+    DateTime? cacheMaisAntigo;
     for (final cell in cells) {
       final hit = await _repo.cache.ler(cell);
       if (hit == null) {
@@ -195,6 +231,9 @@ class AppState extends ChangeNotifier {
       } else {
         _mesclar(hit.postos);
         veioDoCache = true;
+        if (cacheMaisAntigo == null || hit.ts.isBefore(cacheMaisAntigo)) {
+          cacheMaisAntigo = hit.ts;
+        }
         if (!AreaCache.fresco(hit.ts, agora)) faltam.add(cell);
       }
     }
@@ -204,6 +243,9 @@ class AppState extends ChangeNotifier {
     if (faltam.isEmpty) {
       _geracao++;
       carregandoArea = false;
+      offline = false; // cache fresco: salvo offline, não "sem rede"
+      cacheEm = cacheMaisAntigo;
+      erro = null;
       origem = veioDoCache ? 'cache' : origem;
       loadState = LoadState.ready;
       notifyListeners();
@@ -219,6 +261,8 @@ class AppState extends ChangeNotifier {
     } catch (e) {
       if (geracao != _geracao) return;
       erro = e.toString();
+      offline = true;
+      cacheEm = cacheMaisAntigo;
       if (_porCnpj.isEmpty) {
         // Primeira abertura sem rede: cache legado ou seed de Uberlândia.
         final legado = await _repo.carregarCacheLegado();
@@ -262,6 +306,8 @@ class AppState extends ChangeNotifier {
     await _mesclarSemCoordCache();
     _sincronizarEscopoMedias();
     origem = 'api';
+    offline = false;
+    cacheEm = null;
     erro = null;
     carregandoArea = false;
     loadState = LoadState.ready;
@@ -328,6 +374,9 @@ class AppState extends ChangeNotifier {
         // Limpa o texto: ele filtraria os postos da própria cidade.
         filtros = filtros.copyWith(busca: '');
         origem = 'api';
+        offline = false;
+        cacheEm = null;
+        erro = null;
         loadState = LoadState.ready;
         final d = destinoPara(daCidade);
         // O mapa vai se mover p/ a cidade: não baixar a área de novo.
@@ -355,6 +404,9 @@ class AppState extends ChangeNotifier {
       if (achados.postos.isNotEmpty) {
         _mesclar(achados.postos);
         origem = 'api';
+        offline = false;
+        cacheEm = null;
+        erro = null;
         loadState = LoadState.ready;
         await _cachearSemCoord(achados.postos, mesclar: true);
         final d = destinoPara(achados.postos);
@@ -377,7 +429,12 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void atualizarFiltros(Filtros f) { filtros = f; notifyListeners(); }
+  void atualizarFiltros(Filtros f) {
+    filtros = f;
+    _filtrosTocados = true;
+    notifyListeners();
+    unawaited(_salvarFiltros());
+  }
   void selecionar(Posto? p) { selecionado = p; notifyListeners(); }
   void alternarTema() { temaEscuro = !temaEscuro; notifyListeners(); }
 }
