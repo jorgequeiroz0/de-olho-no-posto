@@ -41,8 +41,10 @@ class Glass extends StatelessWidget {
   }
 }
 
+/// 'nao' #475569: contraste do '?' branco = 7,58:1 (WCAG AA/AAA),
+/// legível sob sol; o cinza anterior (#8A97A8) dava só 2,97:1.
 const statusColors = {'grave': Color(0xFFE5483F), 'formal': Color(0xFFF08A1D),
-  'limpo': Color(0xFF1FA463), 'nao': Color(0xFF8A97A8)};
+  'limpo': Color(0xFF1FA463), 'nao': Color(0xFF475569)};
 /// Rótulos padronizados de status (auditoria UI/UX): mesmo texto no
 /// card, nos filtros e na lista — nada de "Auto formal" num lugar e
 /// "Formal" no outro.

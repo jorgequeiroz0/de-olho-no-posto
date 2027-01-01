@@ -67,6 +67,54 @@ String motivoSemInterdicao(String motivo) => motivo
         '')
     .trim();
 
+
+/// Quebra o motivo bruto da ANP em itens, removendo fragmentos
+/// duplicados (a planilha concatena categoria + detalhe e repete o
+/// trecho, ex.: "Bomba Medidora - Aferição Irregular (bomba baixa).
+/// Planta simplificada: ausência ou em desacordo Aferição Irregular
+/// (bomba baixa)."). Sem perder informação: fragmento só cai se já
+/// apareceu (normalizado, sem acento/caixa) ou se é sufixo repetido
+/// de um item anterior.
+List<String> motivoItens(String motivo) {
+  final limpo = motivoSemInterdicao(motivo);
+  if (limpo.isEmpty) return const [];
+  // Separa por ". " e "; " mantendo frases com sentido.
+  final partes = limpo
+      .split(RegExp(r'(?<=[.;])\s+'))
+      .map((s) => s.trim().replaceAll(RegExp(r'[.;]+$'), '').trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+  String norm(String s) => semAcento(s).toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ').trim();
+  final itens = <String>[];
+  final vistos = <String>[];
+  for (var parte in partes) {
+    var n = norm(parte);
+    // Remove sufixo que repete trecho já visto (ex.: "... em desacordo
+    // Aferição Irregular (bomba baixa)" após item com esse trecho).
+    for (final v in vistos) {
+      // maior sufixo de n que aparece em v, com >= 3 palavras
+      final palavras = n.split(' ');
+      for (var i = 0; i <= palavras.length - 3; i++) {
+        final sufixo = palavras.sublist(i).join(' ');
+        if (v.contains(sufixo)) {
+          parte = parte.split(RegExp(r'\s+')).take(i).join(' ');
+          parte = parte.replaceAll(RegExp(r'[:\-–—]+$'), '').trim();
+          n = norm(parte);
+          break;
+        }
+      }
+      if (n.isEmpty) break;
+    }
+    if (n.isEmpty) continue;
+    if (vistos.any((v) => v == n || v.contains(n))) continue;
+    itens.add(parte);
+    vistos.add(n);
+  }
+  return itens;
+}
+
 /// Resumo em texto p/ compartilhar (copiado p/ a área de transferência;
 /// sem dependência nova de share). Nome, status, preço e cidade.
 String resumoCompartilhavel(Posto p) {
@@ -116,7 +164,8 @@ class Regra70Gauge extends StatelessWidget {
       label: 'Regra dos 70%: etanol/gasolina = $pct%, $veredito, '
           'fonte $fonteLabel',
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
+        Wrap(spacing: 4, runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center, children: [
           Text('Regra dos 70%',
               style: TextStyle(color: txt, fontWeight: FontWeight.w700)),
           const SizedBox(width: 4),
@@ -125,7 +174,6 @@ class Regra70Gauge extends StatelessWidget {
                 'ele compensa; acima disso, a gasolina rende mais por real.',
             child: Icon(Icons.help_outline, size: 18, color: txt2),
           ),
-          const Spacer(),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(
@@ -420,9 +468,20 @@ class _DetailCardState extends State<DetailCard> {
                         fontWeight: FontWeight.w700, fontSize: 12.5,
                       ),
                     ),
-                    if (motivoSemInterdicao(f.motivo).isNotEmpty)
-                      Text(motivoSemInterdicao(f.motivo),
-                          style: TextStyle(color: txt2, fontSize: 13)),
+                    for (final item in motivoItens(f.motivo))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('• ',
+                                  style: TextStyle(color: txt2, fontSize: 13)),
+                              Expanded(
+                                  child: Text(item,
+                                      style: TextStyle(
+                                          color: txt2, fontSize: 13))),
+                            ]),
+                      ),
                   ]),
             ),
           Padding(
@@ -511,11 +570,15 @@ class _DetailCardState extends State<DetailCard> {
   }
 
   Future<void> _abrir(BuildContext context, Uri uri, String nome) async {
+    // URLs https universais: com o app instalado abre o app; sem ele,
+    // o próprio sistema cai para o navegador (fallback web). Se o
+    // modo externo falhar, tenta o modo padrão antes de desistir.
     var ok = false;
     try {
-      ok = await launchUrl(uri);
+      ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok) ok = await launchUrl(uri);
     } catch (_) {
-      ok = false;
+      try { ok = await launchUrl(uri); } catch (_) { ok = false; }
     }
     if (!ok && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(

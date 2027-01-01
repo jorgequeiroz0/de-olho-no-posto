@@ -34,16 +34,27 @@ const _statusOrdem = ['grave', 'formal', 'limpo', 'nao'];
 
 /// Forma do status (não só cor): grave ▲, formal ◆, limpo ●✓,
 /// não fiscalizado ●?. [anelAnp] troca a borda branca pelo anel
-/// laranja de preço do levantamento ANP.
-class _FormaStatus extends StatelessWidget {
+/// azul de preço do levantamento ANP (azul p/ não confundir com o
+/// laranja do status formal — anel laranja sobre o círculo cinza '?'
+/// lia como 'círculo laranja com ?').
+class FormaStatus extends StatelessWidget {
   final String status;
   final double size;
   final bool anelAnp;
-  const _FormaStatus(this.status, {this.size = 30, this.anelAnp = false});
+  const FormaStatus(this.status, {this.size = 30, this.anelAnp = false});
   @override Widget build(BuildContext context) {
+    final forma = _forma();
+    if (!anelAnp) return forma;
+    // Anel azul externo separado da forma por respiro branco.
+    return Container(width: size + 6, height: size + 6,
+      decoration: BoxDecoration(shape: BoxShape.circle,
+        border: Border.all(color: const Color(0xFF0B5FFF), width: 2.5)),
+      child: Center(child: forma));
+  }
+  Widget _forma() {
     final cor = statusColors[status] ?? Colors.grey;
-    final borda = anelAnp ? const Color(0xFFD97706) : Colors.white;
-    final largura = anelAnp ? 2.5 : 2.0;
+    const borda = Colors.white;
+    const largura = 2.0;
     const sombra = [BoxShadow(color: Colors.black26, blurRadius: 3)];
     switch (status) {
       case 'grave':
@@ -126,6 +137,26 @@ class _CnpjFormatter extends TextInputFormatter {
     final texto = b.toString();
     return TextEditingValue(text: texto,
         selection: TextSelection.collapsed(offset: texto.length));
+  }
+}
+
+
+/// Fileira horizontal com fade na borda direita: o corte do último
+/// chip lê como "tem mais para o lado", não como truncamento.
+class ScrollFade extends StatelessWidget {
+  final Widget child;
+  const ScrollFade({super.key, required this.child});
+  @override Widget build(BuildContext context) {
+    final fundo = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF0B1220) : Colors.white;
+    return Stack(children: [
+      SingleChildScrollView(scrollDirection: Axis.horizontal, child: child),
+      Positioned(right: 0, top: 0, bottom: 0, width: 28,
+        child: IgnorePointer(child: DecoratedBox(
+          decoration: BoxDecoration(gradient: LinearGradient(
+            begin: Alignment.centerLeft, end: Alignment.centerRight,
+            colors: [fundo.withValues(alpha: 0), fundo.withValues(alpha: .85)]))))),
+    ]);
   }
 }
 
@@ -504,7 +535,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       for (final st in _statusOrdem)
         Padding(padding: const EdgeInsets.only(bottom: 6),
           child: Row(children: [
-            _FormaStatus(st, size: 22),
+            FormaStatus(st, size: 22),
             const SizedBox(width: 10),
             Text(statusLabels[st] ?? st,
               style: TextStyle(color: cs.onSurface)),
@@ -619,7 +650,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
               secao('Fiscalização ANP', [
                 for (final st in _statusOrdem)
                   FilterChip(
-                    avatar: _FormaStatus(st, size: 18),
+                    avatar: FormaStatus(st, size: 18),
                     label: Text('${statusLabels[st]} (${contagens[st] ?? 0})'),
                     selected: f.status.contains(st),
                     onSelected: (on) => _alternarStatus(st, on)),
@@ -666,7 +697,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final info = comb == null ? null : p.precos[comb];
     final menor = comb != null && vis.isNotEmpty && vis.first.cnpj == p.cnpj;
     // Forma do status em caixa de toque de 48dp; grave pulsa.
-    Widget forma = _FormaStatus(p.status, size: 30, anelAnp: p.temPrecoAnp);
+    Widget forma = FormaStatus(p.status, size: 30, anelAnp: p.temPrecoAnp);
     if (p.status == 'grave') {
       forma = AnimatedBuilder(animation: _pulse,
         builder: (_, child) => Transform.scale(
@@ -877,15 +908,16 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   Widget _chipsStatus() {
     final contagens = contagensStatus(s.todos);
     return Padding(padding: const EdgeInsets.only(bottom: 8),
-      child: SingleChildScrollView(scrollDirection: Axis.horizontal,
+      child: ScrollFade(
         child: Row(children: [
           for (final st in _statusOrdem)
             Padding(padding: const EdgeInsets.only(right: 6),
               child: FilterChip(
-                avatar: _FormaStatus(st, size: 18),
+                avatar: FormaStatus(st, size: 18),
                 label: Text('${statusLabelsCurtos[st] ?? st} (${contagens[st] ?? 0})'),
                 selected: s.filtros.status.contains(st),
                 visualDensity: VisualDensity.compact,
+                labelPadding: const EdgeInsets.symmetric(horizontal: 2),
                 onSelected: (on) => _alternarStatus(st, on))),
           if (s.filtros.temFiltroAtivo)
             ActionChip(
@@ -955,7 +987,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
           visualDensity: VisualDensity.compact));
     }
     final m = s.medias;
-    return SingleChildScrollView(scrollDirection: Axis.horizontal,
+    return ScrollFade(
       child: Row(children: [
         for (final k in ['gasolina', 'etanol', 'diesel_s10', 'aditivada'])
           if (m[k] != null) Padding(padding: const EdgeInsets.only(right: 6),
@@ -999,7 +1031,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       final p = vis[i];
       final comb = s.filtros.combustivel;
       return ListTile(dense: true,
-        leading: _FormaStatus(p.status, size: 22),
+        leading: FormaStatus(p.status, size: 22),
         title: Text(p.nome, style: TextStyle(color: cs.onSurface, fontSize: 13),
           maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text('${p.bandeira} · ${p.bairro}'

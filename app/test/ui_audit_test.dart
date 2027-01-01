@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:postos_uberlandia_anp/logic/clustering.dart';
@@ -5,6 +6,7 @@ import 'package:postos_uberlandia_anp/logic/filters.dart';
 import 'package:postos_uberlandia_anp/models/posto.dart';
 import 'package:postos_uberlandia_anp/widgets/detail_card.dart';
 import 'package:postos_uberlandia_anp/widgets/glass.dart';
+import 'package:postos_uberlandia_anp/screens/home_screen.dart';
 
 Posto mk(
   String nome,
@@ -310,4 +312,42 @@ void main() {
       expect(resumo, contains('Uberlândia/MG'));
     });
   });
+  group('polimento v1.2.1', () {
+  test('motivoItens deduplica fragmento repetido da ANP', () {
+    final itens = motivoItens(
+        'Bomba Medidora - Aferição Irregular (bomba baixa). '
+        'Planta simplificada: ausência ou em desacordo '
+        'Aferição Irregular (bomba baixa).');
+    expect(itens.length, 2);
+    expect(itens[0], contains('Bomba Medidora'));
+    expect(itens[1], contains('Planta simplificada'));
+    expect(itens[1], contains('desacordo'));
+    expect(itens[1].toLowerCase(), isNot(contains('aferição')));
+  });
+  test('motivoItens mantém itens distintos e remove duplicado exato', () {
+    expect(motivoItens('Termodensímetro parado. Termodensímetro parado.'),
+        ['Termodensímetro parado']);
+    expect(motivoItens(''), isEmpty);
+  });
+  testWidgets('formal é losango sem ?; nao é círculo cinza com ?',
+      (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(body: Column(children: [
+      FormaStatus('formal'),
+      FormaStatus('nao', anelAnp: true),
+    ]))));
+    expect(find.text('?'), findsOneWidget); // só o nao
+    expect(find.descendant(of: find.byType(FormaStatus).first,
+        matching: find.byType(Transform)), findsOneWidget); // losango
+  });
+  test('contraste do ? branco sobre cinza nao >= 4.5:1', () {
+    double lum(Color c) {
+      double f(double v) =>
+          v <= 0.03928 ? v / 12.92 : math.pow((v + 0.055) / 1.055, 2.4) as double;
+      return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+    }
+    final ratio = 1.05 / (lum(statusColors['nao']!) + 0.05);
+    expect(ratio, greaterThanOrEqualTo(4.5));
+  });
+});
 }
